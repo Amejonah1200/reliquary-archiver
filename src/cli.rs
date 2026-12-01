@@ -15,6 +15,8 @@ use tracing::{error, info, instrument, warn};
 
 use crate::Args;
 use crate::accounts::MultiAccountManager;
+#[cfg(feature = "pcap-parser")]
+use crate::capture::pipe::is_pipe;
 use crate::capture::{Replay, SourceSpec, Tap};
 use crate::session::{CaptureSession, SessionEvent};
 
@@ -48,12 +50,24 @@ impl TryFrom<&Args> for SourceSpec {
             return Ok(Replay::Etl(path.clone()).into());
         }
 
+        #[cfg(feature = "pcap-parser")]
+        if let Some(path) = &args.pcap_file_live {
+            return Ok(if is_pipe(path) {
+                Tap::PcaparsePipe(path.clone()).into()
+            } else {
+                Replay::Pcaparse(path.clone()).into()
+            });
+        }
+
         // pcap is preferred when both backends are built in
         #[cfg(feature = "pcap")]
         return Ok(Tap::Pcap.into());
 
         #[cfg(all(not(feature = "pcap"), feature = "pktmon"))]
         return Ok(Tap::Pktmon.into());
+
+        #[cfg(not(any(feature = "pcap", feature = "pktmon")))]
+        Err("pcap-parser requires the --pcap-file-live option")
     }
 }
 
