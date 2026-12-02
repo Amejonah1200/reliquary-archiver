@@ -12,22 +12,29 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Debug, Display};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::sync::mpsc;
 use tokio_stream::StreamMap;
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
-use tracing::instrument;
+use tracing::{debug, instrument};
 
 #[cfg(all(windows, feature = "pktmon"))]
 pub mod pktmon;
 
-#[cfg(feature = "pcap")]
+#[cfg(feature = "pcap-parser")]
+pub mod pcap_file;
+
+#[cfg(any(feature = "pcap", feature = "pcap-parser"))]
 pub mod pipe;
 
 #[cfg(feature = "pcap")]
 pub mod pcap;
+
+#[cfg(feature = "tzsp")]
+pub mod tzsp;
 
 /// The UDP ports the game talks to its servers on
 const GAME_PORTS: (u16, u16) = (23301, 23302);
@@ -59,6 +66,13 @@ impl Error for CaptureError {
         match self {
             CaptureError::Device(e) | CaptureError::Filter(e) | CaptureError::Capture(e) => Some(e.as_ref()),
         }
+    }
+}
+
+impl CaptureError {
+    #[inline]
+    pub fn device<E: Error + Send + Sync + 'static>(err: E) -> CaptureError {
+        CaptureError::Device(BoxError::from(err))
     }
 }
 
@@ -97,6 +111,11 @@ pub enum Tap {
     /// pipe too), so it's only reopened when it ends if it's a named pipe a new writer can connect to
     #[cfg(feature = "pcap")]
     PcapPipe(PathBuf),
+    /// Read pcap data as it's written to a pipe or fifo
+    #[cfg(feature = "pcap-parser")]
+    PcaparsePipe(PathBuf),
+    #[cfg(feature = "tzsp")]
+    TZSP { bind_address: String, port: u16 },
 }
 
 /// A recorded capture, read once from start to end
@@ -108,6 +127,8 @@ pub enum Replay {
     /// A recorded .etl file
     #[cfg(feature = "pktmon")]
     Etl(PathBuf),
+    #[cfg(feature = "pcap-parser")]
+    Pcaparse(PathBuf),
 }
 
 /// Describes where packets should be read from
@@ -125,6 +146,7 @@ impl SourceSpec {
 
     /// Start reading packets from the source
     pub fn open(&self) -> Result<PacketStream> {
+        debug!("opening tap packet");
         match self {
             SourceSpec::Tap(tap) => Ok(tap.open()),
             SourceSpec::Replay(replay) => replay.open(),
@@ -156,11 +178,14 @@ impl Tap {
         let tap = self.clone();
         async_stream::stream! {
             loop {
+                debug!("opening tap packet once");
                 match tap.open_once() {
                     Ok(mut packets) => {
+                        debug!("awaiting next packets");
                         while let Some(packet) = packets.next().await {
                             yield packet;
                         }
+                        debug!("tap packets done");
 
                         let Some(delay) = tap.reopen_delay() else {
                             tracing::info!("capture finished");
@@ -197,6 +222,10 @@ impl Tap {
             // Opening a named pipe waits for the next writer, so there's no need to hold off
             #[cfg(feature = "pcap")]
             Tap::PcapPipe(path) => pipe::is_named_pipe(path).then_some(Duration::ZERO),
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(_) => None,
+            #[cfg(feature = "tzsp")]
+            Tap::TZSP { .. } => None,
         }
     }
 
@@ -209,8 +238,13 @@ impl Tap {
             // libpcap reads a pipe as packets are written to it, and stdin for "-"
             #[cfg(feature = "pcap")]
             Tap::PcapPipe(path) => Box::new(pcap::PcapFileSource::new(path.clone())),
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(path) => Box::new(pcap_file::PcapFile::new(path.clone())),
+            #[cfg(feature = "tzsp")]
+            Tap::TZSP { bind_address, port } => Box::new(tzsp::TZSPSocket::new(bind_address.clone(), *port)),
         };
 
+        debug!("opening tap packet once");
         source.open()
     }
 }
@@ -247,6 +281,8 @@ impl Replay {
             Replay::Pcap(path) => Box::new(pcap::PcapFileSource::new(path.clone())),
             #[cfg(feature = "pktmon")]
             Replay::Etl(path) => Box::new(pktmon::EtlFileSource::new(path.clone())),
+            #[cfg(feature = "pcap-parser")]
+            Replay::Pcaparse(path) => Box::new(pcap_file::PcapFile::new(path.clone())),
         };
 
         source.open()
