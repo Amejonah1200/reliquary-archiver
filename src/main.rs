@@ -1,5 +1,4 @@
 #![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
-extern crate core;
 
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -19,16 +18,19 @@ mod rgui;
 #[cfg(windows)]
 mod update;
 
-#[cfg(all(not(feature = "pcap"), feature = "pktmon"))]
+#[cfg(pktmon_only)]
 mod elevation;
 
 mod accounts;
 mod capture;
 mod cli;
+mod dirs;
 mod logging;
 mod merge;
 mod session;
 mod stall;
+#[allow(dead_code)]
+mod warps;
 
 #[derive(Parser, Debug, Clone)]
 struct Args {
@@ -75,6 +77,11 @@ struct Args {
     #[arg(short, long)]
     log_path: Option<PathBuf>,
 
+    /// Folder to keep the warp database in, instead of the app's data folder
+    #[cfg(feature = "warps")]
+    #[arg(long, env = "RELIQUARY_ARCHIVER_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
     /// Don't check for updates, only applicable on Windows
     #[arg(long)]
     no_update: bool,
@@ -99,6 +106,18 @@ struct Args {
     #[cfg(all(windows, feature = "gui"))]
     #[arg(long, short = 'd')]
     detach: bool,
+
+    /// Everything after this goes to the GUI's own tooling, e.g. `--ui --snap out.png --scene ready`
+    /// renders a screen to an image without opening a window or capturing anything
+    #[cfg(feature = "gui")]
+    #[arg(long, hide = true, num_args = 0.., allow_hyphen_values = true)]
+    ui: Option<Vec<String>>,
+
+    /// Open the GUI with a second window that puts it into any state, capturing nothing. Only in
+    /// debug builds
+    #[cfg(all(feature = "gui", debug_assertions))]
+    #[arg(long, hide = true)]
+    test_controller: bool,
 
     /// Continues reading from replay even if all of the export is ready (mainly used for debugging)
     #[arg(short, long)]
@@ -135,30 +154,22 @@ async fn main() {
         error!("Backtrace: {:#?}", backtrace);
     }));
 
-    // Attach to parent console on Windows GUI builds
-    // This is needed for --help output and headless mode to be visible
-    // AttachConsole fails if no parent console exists (e.g. double-clicked from Explorer)
-    #[cfg(all(windows, feature = "gui"))]
-    let has_console =
-        unsafe { windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS).is_ok() };
+    let args = parse_args();
 
-    let args = Args::parse();
-
-    // Detach from parent terminal if requested
-    #[cfg(all(windows, feature = "gui"))]
-    if args.detach {
-        unsafe { windows::Win32::System::Console::FreeConsole().ok() };
+    if let Err(e) = logging::tracing_init(args.verbose, args.log_path.as_deref()) {
+        error!("Could not create the log file: {}", e);
+        return;
     }
-
-    // Allocate a console for headless mode if AttachConsole didn't work
-    #[cfg(all(windows, feature = "gui"))]
-    if args.headless && !has_console && !args.detach {
-        unsafe { windows::Win32::System::Console::AllocConsole().ok() };
-    }
-
-    logging::tracing_init(args.verbose, args.log_path.as_deref());
 
     debug!(?args);
+
+    #[cfg(feature = "warps")]
+    if let Some(dir) = &args.data_dir
+        && let Err(e) = dirs::set_data_dir(dir)
+    {
+        error!("Could not use {} as the data folder: {}", dir.display(), e);
+        return;
+    }
 
     // AssertUnwindSafe is justified as all we do is write a crash log before ending the program and therefore there is no risk posed by potential broken invariants
     if let Err(payload) = AssertUnwindSafe(run(args)).catch_unwind().await {
@@ -171,25 +182,61 @@ async fn main() {
     }
 }
 
+/// Parses the arguments, with a console to show them in.
+///
+/// Windows GUI builds don't get a console of their own. They attach to the parent's so that --help
+/// and headless mode are visible, let go of it for --detach, and open one for headless mode when
+/// there is no parent console (e.g. when double-clicked from Explorer).
+fn parse_args() -> Args {
+    #[cfg(all(windows, feature = "gui"))]
+    {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, FreeConsole};
+
+        let has_console = unsafe { AttachConsole(ATTACH_PARENT_PROCESS).is_ok() };
+        let args = Args::parse();
+        if args.detach {
+            let _ = unsafe { FreeConsole() };
+        } else if args.headless && !has_console {
+            let _ = unsafe { AllocConsole() };
+        }
+        args
+    }
+
+    #[cfg(not(all(windows, feature = "gui")))]
+    Args::parse()
+}
+
+/// Whether capturing needs administrator rights the program doesn't have
+fn needs_admin() -> bool {
+    #[cfg(pktmon_only)]
+    return !elevation::is_admin();
+
+    #[cfg(not(pktmon_only))]
+    false
+}
+
 async fn run(args: Args) {
+    #[cfg(feature = "gui")]
+    let gui_mode = !args.headless;
+    // Only the Windows self-update reads it without the GUI
+    #[cfg(not(feature = "gui"))]
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let gui_mode = false;
+
     // Only self update on Windows, since that's the only platform we ship releases for
     // In GUI mode, the update check is handled by the GUI after it launches
     #[cfg(windows)]
+    if !gui_mode
+        && !args.no_update
+        && !std::env::var("NO_SELF_UPDATE").is_ok_and(|v| v == "1")
+        && let Err(e) = update::update_interactive(args.auth_token.as_deref(), args.always_update)
     {
-        #[cfg(feature = "gui")]
-        let gui_mode = !args.headless;
-        #[cfg(not(feature = "gui"))]
-        let gui_mode = false;
-
-        if !gui_mode && !args.no_update && !std::env::var("NO_SELF_UPDATE").is_ok_and(|v| v == "1") {
-            if let Err(e) = update::update_interactive(args.auth_token.as_deref(), args.always_update) {
-                error!("Failed to update: {}", e);
-            }
-        }
+        error!("Failed to update: {}", e);
     }
 
-    #[cfg(all(not(feature = "pcap"), feature = "pktmon"))]
-    if !elevation::is_admin() {
+    // The GUI explains why and offers to restart itself, the CLI asks right away
+    if !gui_mode && needs_admin() {
+        #[cfg(pktmon_only)]
         elevation::prompt_and_escalate();
         return;
     }
@@ -203,7 +250,7 @@ async fn run(args: Args) {
     };
 
     #[cfg(feature = "gui")]
-    if !args.headless {
+    if gui_mode {
         // The GUI taps traffic for as long as it runs, recordings are opened from inside it
         let tap = match source_spec {
             SourceSpec::Tap(tap) => tap,
@@ -213,13 +260,20 @@ async fn run(args: Args) {
             }
         };
 
-        rgui::run(tap).unwrap();
+        gui::run(tap, gui::Options {
+            needs_admin: needs_admin(),
+            no_update: args.no_update,
+            ui_args: args.ui.clone().unwrap_or_default(),
+            #[cfg(debug_assertions)]
+            test_controller: args.test_controller,
+        });
 
         // Check if we need to spawn the updated version after GUI exits
-        if update::should_spawn_after_exit() {
-            if let Err(e) = update::spawn_updated_version() {
-                error!("Failed to spawn updated version: {}", e);
-            }
+        #[cfg(windows)]
+        if update::should_spawn_after_exit()
+            && let Err(e) = update::spawn_updated_version()
+        {
+            error!("Failed to spawn updated version: {}", e);
         }
         return;
     }

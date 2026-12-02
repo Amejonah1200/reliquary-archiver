@@ -11,23 +11,36 @@ readme = "README.md"
 
 [dependencies]
 async-stream = "0.3.6"
-clap = { version = "4.5.31", features = ["derive"] }
-chrono = "0.4.40"
+clap = { version = "4.5.31", features = ["derive", "env"] }
 color-eyre = "0.6.3"
+jiff = "1.0.3"
 protobuf = "=3.7.1" # match the protobuf version used in reliquary-codegen
 serde = { version = "1.0.218", features = ["derive"] }
 serde_json = "1.0.139"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
-reliquary = { git = "https://github.com/IceDynamix/reliquary", tag = "v25.0.0", features = [
+bitflags = "2.13"
+# The warp history database
+rusqlite = { optional = true, version = "0.43", features = ["bundled"] }
+# Star Rail Station backups are lz-string compressed
+lz-str = { optional = true, version = "0.2.1" }
+# Fetches the game's warp history. rustls on ring, which ureq already builds, instead of the
+# default aws-lc
+reqwest = { optional = true, version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query"] }
+rustls = { optional = true, version = "0.23", default-features = false, features = ["ring", "std"] }
+# Read warp history links, and find them in the game's web cache
+url = { optional = true, version = "2.5" }
+regex = { optional = true, version = "1.11" }
+reliquary = { git = "https://github.com/IceDynamix/reliquary", tag = "v25.0.1", features = [
     "proto-rqa",
+    "proto-auth",
 ] }
 tokio = { version = "1.44.2", features = ["full"] }
 tokio-stream = { version = "0.1.17", features = ["sync"] }
 tokio-util = { optional = true, version = "0.7.20", features = ["codec", "net"] }
 futures = { version = "0.3.31" }
 serde_with = "3.12.0"
-rfd = { optional = true, version = "0.17.2" }
+open = "5.3.2"
 tracing-log = "0.2.0"
 axum = { optional = true, version = "0.8.3", features = ["ws", "tracing"] }
 # unreleased 3.0: sets immediate mode on Windows (rust-pcap/pcap#381) and reports a vanished interface as its own error
@@ -35,17 +48,34 @@ pcap = { optional = true, git = "https://github.com/rust-pcap/pcap", rev = "f347
 pcaparse = { optional = true, git = "https://github.com/traceflight/pcaparse.git", rev = "f6d0e853d959a4243ad87605425f357cad2e417a", features = ["async-trait", "tokio", "tokio-byteorder"] }
 raxis = { optional = true, git = "https://github.com/emmachase/raxis", rev = "662f22f2ef1c689478a1bb715902120200bd34ce", features = ["tokio"] }
 nom = { optional = true, version = "8.0.0" }
+# Rune at a `dev` revision. Every Rune line (here and in `[patch.crates-io]`) takes the same rev
+rune = { optional = true, git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51", default-features = false, features = [
+    "accessibility",
+    "dbus",
+    "embedded-fonts",
+    "native-file-dialog",
+    # SVG backgrounds, which the background picker offers
+    "svg",
+] }
+rune-kit = { optional = true, git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+png = { optional = true, version = "0.18" }
+# Decodes custom backgrounds (Rune decodes with it too); QOI keeps their scaled copies
+image = { optional = true, version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "qoi"] }
+# Names the scaled copies of backgrounds by a hash of where they came from
+sha2 = { optional = true, version = "0.11" }
 
 [target.'cfg(windows)'.dependencies]
 self_update = { version = "0.44.0", features = ['ureq', 'rustls'], default-features = false }
+rfd = { optional = true, version = "0.17.2" }
 pktmon = { optional = true, version = "0.6.2", features = ["tokio"] }
-windows = { optional = true, version = "0.61" }
+windows = { optional = true, version = "0.62" }
 windows-registry = { optional = true, version = "0.6.1" }
 
 [build-dependencies]
 ureq = { version = "2.12.1", features = ["json"] }
-reliquary = { git = "https://github.com/IceDynamix/reliquary", tag = "v25.0.0", features = [
+reliquary = { git = "https://github.com/IceDynamix/reliquary", tag = "v25.0.1", features = [
     "proto-rqa",
+    "proto-auth",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
@@ -57,23 +87,70 @@ winres = "0.1.12"
 # to circumvent the addition that happens in the kcp library
 overflow-checks = false
 
+# Image decoding unoptimized is slow enough to notice: a large background took over ten seconds
+# to show in a debug build. The codecs, and Rune for its mip maps, are optimized even there
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+[profile.dev.package.qoi]
+opt-level = 3
+[profile.dev.package.rune]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"         # optimize for size
 lto = true
 overflow-checks = false # see comment above
 
+# Size optimization makes image decoding several times slower; a background took two seconds
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.zune-core]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.image-webp]
+opt-level = 3
+[profile.release.package.qoi]
+opt-level = 3
+[profile.release.package.rune]
+opt-level = 3
+
 [features]
-default = ["pcap", "stream"]
+default = ["pcap", "stream", "warps"]
 gui = [
     "stream",
-    "dep:raxis",
+    "warps",
+    "dep:rune",
+    "dep:rune-kit",
+    "dep:png",
+    "dep:image",
+    "dep:sha2",
     "dep:rfd",
     "windows/Win32_Foundation",
     "windows/Win32_System_Console",
+    "windows/Win32_System_LibraryLoader",
     "windows/Win32_System_Registry",
+    "windows/Win32_UI_Shell",
+    "windows/Win32_UI_WindowsAndMessaging",
     "windows-registry"
 ]
 stream = ["dep:axum"]
+# Keeps every warp in a database, synced with the game's history
+warps = ["dep:rusqlite", "dep:lz-str", "dep:reqwest", "dep:rustls", "dep:url", "dep:regex"]
 pcap = ["dep:pcap"]
 pcap-parser = ["dep:pcaparse"]
 pktmon = [
@@ -88,3 +165,16 @@ tzsp = [
     "dep:nom",
     "dep:tokio-util"
 ]
+
+# Rune builds on patched copies of these, and Cargo doesn't take a dependency's patches: an app
+# that depends on Rune patches them too, from the same Rune (Rune's README, "Depending on Rune").
+# winit and sctk-adwaita go together
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }

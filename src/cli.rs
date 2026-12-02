@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Local;
 use futures::lock::Mutex;
 use futures::{FutureExt, StreamExt, future, select};
+#[cfg(feature = "stream")]
+use reliquary_archiver::export::fribbels::CaptureEvent;
 use reliquary_archiver::export::fribbels::Export;
 use tokio::pin;
 use tracing::{error, info, instrument, warn};
@@ -19,6 +20,8 @@ use crate::accounts::MultiAccountManager;
 use crate::capture::pipe::is_pipe;
 use crate::capture::{Replay, SourceSpec, Tap};
 use crate::session::{CaptureSession, SessionEvent};
+#[cfg(feature = "warps")]
+use crate::warps::service::{Command as WarpCommand, Tone, Update, WarpService};
 
 pub async fn run(args: Args, source: SourceSpec) {
     match capture(&args, &source).await {
@@ -72,7 +75,7 @@ impl TryFrom<&Args> for SourceSpec {
         #[cfg(feature = "pcap")]
         return Ok(Tap::Pcap.into());
 
-        #[cfg(all(not(feature = "pcap"), feature = "pktmon"))]
+        #[cfg(pktmon_only)]
         return Ok(Tap::Pktmon.into());
 
         #[cfg(not(any(feature = "pcap", feature = "pktmon")))]
@@ -85,25 +88,37 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
     let manager = Arc::new(Mutex::new(MultiAccountManager::new()));
 
     // Recorded captures are read from start to end, streaming only makes sense for live traffic
+    // The account the WebSocket clients follow, and what the capture learns, for the server to send
     #[cfg(feature = "stream")]
-    let selected_account_tx = (args.stream && source.is_tap()).then(|| {
-        use crate::websocket::{PortSource, start_websocket_server};
-
-        let (tx, rx) = tokio::sync::watch::channel::<Option<u32>>(None);
-
-        tokio::spawn(start_websocket_server(PortSource::Fixed(args.websocket_port), manager.clone(), rx));
+    let stream = if args.stream && source.is_tap() {
+        let (selected_tx, selected_rx) = tokio::sync::watch::channel::<Option<u32>>(None);
+        let captures = tokio::sync::broadcast::channel(100).0;
 
         info!("WebSocket server starting on port {}...", args.websocket_port);
-        tx
-    });
+        let server = crate::websocket::start_websocket_server(args.websocket_port, manager.clone(), captures.clone(), selected_rx);
+        if let Err(e) = server.await {
+            error!("Could not start the WebSocket server on port {}: {}", args.websocket_port, e);
+            return None;
+        }
+
+        Some((selected_tx, captures))
+    } else {
+        None
+    };
 
     #[cfg(feature = "stream")]
-    let streaming = selected_account_tx.is_some();
+    let streaming = stream.is_some();
 
     #[cfg(not(feature = "stream"))]
     let streaming = false;
 
-    let mut packets = source.open().expect("Failed to start packet capture").fuse();
+    let mut packets = match source.open() {
+        Ok(packets) => packets.fuse(),
+        Err(e) => {
+            error!("Cannot start capturing: {}", e);
+            return None;
+        }
+    };
 
     let timeout = if !source.is_tap() {
         None
@@ -123,12 +138,27 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
         let timeout_future = maybe_timeout(timeout).fuse();
     );
 
+    // Warps are kept from live traffic only: a recording's pulls would be kept as made now
+    #[cfg(feature = "warps")]
+    let warps = source.is_tap().then(|| {
+        WarpService::start(
+            &tokio::runtime::Handle::current(),
+            crate::warps::store::default_path(),
+            log_warp_update,
+        )
+    });
+
     let mut session = CaptureSession::new(manager, true);
 
     'recv: loop {
         let packet = select! {
             packet = packets.next() => match packet {
                 Some(Ok(packet)) => packet,
+                // A tap reopens itself after an error, a recording can't be read any further
+                Some(Err(e)) if source.is_tap() => {
+                    warn!(%e);
+                    continue 'recv;
+                }
                 Some(Err(e)) => {
                     warn!(%e);
                     break 'recv;
@@ -141,15 +171,23 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
 
         for event in session.handle_packet(packet).await {
             match event {
-                SessionEvent::AccountSeen { uid } => {
+                SessionEvent::Capture(captured) => {
+                    #[cfg(feature = "warps")]
+                    if let Some(warps) = &warps {
+                        warps.send(WarpCommand::Capture(captured.clone()));
+                    }
+
                     #[cfg(feature = "stream")]
-                    if let Some(tx) = &selected_account_tx {
-                        tx.send(Some(uid)).ok();
-                        info!(uid, "Auto-selected account for WebSocket streaming");
+                    if let Some((selected, captures)) = &stream {
+                        if matches!(captured.event, CaptureEvent::LoggedIn) {
+                            selected.send(Some(captured.uid)).ok();
+                            info!(uid = captured.uid, "Auto-selected account for WebSocket streaming");
+                        }
+                        captures.send(captured).ok();
                     }
 
                     #[cfg(not(feature = "stream"))]
-                    let _ = uid;
+                    let _ = captured;
                 }
                 SessionEvent::LoginFinished if !streaming && !args.keep_reading => {
                     info!("detected login end, assume initialization is finished");
@@ -172,7 +210,31 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
         }
     }
 
+    // What the capture saw last, a pull or an authkey and the sync it starts, is kept before exiting
+    #[cfg(feature = "warps")]
+    if let Some(warps) = &warps {
+        warps.finish().await;
+    }
+
     session.export().await
+}
+
+/// Headless, what the warp service has to say goes to the log
+#[cfg(feature = "warps")]
+fn log_warp_update(update: Update) {
+    match update {
+        Update::Unavailable(why) => warn!("not keeping warps: {why}"),
+        Update::Notice(notice) => {
+            let title = notice.title();
+            let detail = notice.detail().map(|detail| format!(": {detail}")).unwrap_or_default();
+            match notice.tone() {
+                Tone::Info => info!("{title}{detail}"),
+                Tone::Error => warn!("{title}{detail}"),
+            }
+        }
+        Update::Busy { what: Some(what), .. } => tracing::debug!("{what}"),
+        _ => {}
+    }
 }
 
 async fn maybe_timeout(timeout: Option<Duration>) {
@@ -184,7 +246,9 @@ async fn maybe_timeout(timeout: Option<Duration>) {
 }
 
 fn write_output(output: Option<PathBuf>, export: &Export) {
-    let default_name = Local::now().format("archive_output-%Y-%m-%dT%H-%M-%S.json").to_string();
+    let default_name = jiff::ZonedDateTime::now()
+        .strftime("archive_output-%Y-%m-%dT%H-%M-%S.json")
+        .to_string();
     let mut output_file = output.unwrap_or_else(|| PathBuf::from(&default_name));
 
     info!("exporting collected data");
@@ -216,7 +280,7 @@ fn write_json(path: &Path, export: &Export) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[cfg(feature = "gui")]
+#[cfg(all(windows, feature = "gui"))]
 fn pick_alternative_path(file_name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Select output file location")
@@ -225,7 +289,7 @@ fn pick_alternative_path(file_name: &str) -> Option<PathBuf> {
         .save_file()
 }
 
-#[cfg(not(feature = "gui"))]
+#[cfg(not(all(windows, feature = "gui")))]
 fn pick_alternative_path(_file_name: &str) -> Option<PathBuf> {
     None
 }

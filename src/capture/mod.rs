@@ -12,14 +12,13 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Debug, Display};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::sync::mpsc;
 use tokio_stream::StreamMap;
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
-use tracing::{debug, instrument};
+use tracing::instrument;
 
 #[cfg(all(windows, feature = "pktmon"))]
 pub mod pktmon;
@@ -146,7 +145,6 @@ impl SourceSpec {
 
     /// Start reading packets from the source
     pub fn open(&self) -> Result<PacketStream> {
-        debug!("opening tap packet");
         match self {
             SourceSpec::Tap(tap) => Ok(tap.open()),
             SourceSpec::Replay(replay) => replay.open(),
@@ -178,14 +176,11 @@ impl Tap {
         let tap = self.clone();
         async_stream::stream! {
             loop {
-                debug!("opening tap packet once");
                 match tap.open_once() {
                     Ok(mut packets) => {
-                        debug!("awaiting next packets");
                         while let Some(packet) = packets.next().await {
                             yield packet;
                         }
-                        debug!("tap packets done");
 
                         let Some(delay) = tap.reopen_delay() else {
                             tracing::info!("capture finished");
@@ -211,8 +206,6 @@ impl Tap {
 
     /// How long to wait before reopening the tap after it ends, or `None` if it's done for good
     fn reopen_delay(&self) -> Option<std::time::Duration> {
-        use std::time::Duration;
-
         match self {
             // Device captures shouldn't end, give whatever went wrong a moment to recover
             #[cfg(feature = "pcap")]
@@ -244,7 +237,6 @@ impl Tap {
             Tap::TZSP { bind_address, port } => Box::new(tzsp::TZSPSocket::new(bind_address.clone(), *port)),
         };
 
-        debug!("opening tap packet once");
         source.open()
     }
 }
