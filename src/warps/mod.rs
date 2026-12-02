@@ -27,9 +27,13 @@ pub mod api;
 #[cfg(feature = "warps")]
 pub mod authkey;
 #[cfg(feature = "warps")]
+pub mod baked;
+#[cfg(feature = "warps")]
 pub mod csv;
 #[cfg(feature = "warps")]
 pub mod notice;
+#[cfg(feature = "warps")]
+pub mod odds;
 #[cfg(feature = "warps")]
 pub mod reconcile;
 #[cfg(feature = "warps")]
@@ -194,6 +198,9 @@ pub struct Pull {
     /// Where it came in its request, 0 for a single pull
     pub batch_index: u8,
     pub sources: Sources,
+    /// Its row in the database, which stays the same once the history gives a live pull its id.
+    /// Corrections to the pity are pinned to it. None for a pull that isn't kept yet
+    pub row: Option<i64>,
 }
 
 impl Pull {

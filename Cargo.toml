@@ -48,8 +48,10 @@ pcap = { optional = true, git = "https://github.com/rust-pcap/pcap", rev = "f347
 pcaparse = { optional = true, git = "https://github.com/traceflight/pcaparse.git", rev = "f6d0e853d959a4243ad87605425f357cad2e417a", features = ["async-trait", "tokio", "tokio-byteorder"] }
 raxis = { optional = true, git = "https://github.com/emmachase/raxis", rev = "662f22f2ef1c689478a1bb715902120200bd34ce", features = ["tokio"] }
 nom = { optional = true, version = "8.0.0" }
-# Rune at a `dev` revision. Every Rune line (here and in `[patch.crates-io]`) takes the same rev
-rune = { optional = true, git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51", default-features = false, features = [
+# Rune from our fork (emmachase/rune, its `resize-overlay` branch): upstream `dev` at 95ec635ef plus
+# the resize overlay on Windows (anomalyco/rune#2113). Every Rune line (here and in
+# `[patch.crates-io]`) takes the same rev. Back to anomalyco/rune once the overlay lands upstream
+rune = { optional = true, git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00", default-features = false, features = [
     "accessibility",
     "dbus",
     "embedded-fonts",
@@ -57,15 +59,17 @@ rune = { optional = true, git = "https://github.com/anomalyco/rune", rev = "0485
     # SVG backgrounds, which the background picker offers
     "svg",
 ] }
-rune-kit = { optional = true, git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+rune-kit = { optional = true, git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
 png = { optional = true, version = "0.18" }
 # Decodes custom backgrounds (Rune decodes with it too); QOI keeps their scaled copies
 image = { optional = true, version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "qoi"] }
-# Names the scaled copies of backgrounds by a hash of where they came from
+# Decodes the warp art, which hsr-warp-art keeps as JPEG XL
+jxl-oxide = { optional = true, version = "0.12", default-features = false }
+# Checks downloaded warp art against the SHA-256 its manifest gives
 sha2 = { optional = true, version = "0.11" }
 
 [target.'cfg(windows)'.dependencies]
-self_update = { version = "0.44.0", features = ['ureq', 'rustls'], default-features = false }
+self_update = { optional = true, version = "0.44.0", features = ['ureq', 'rustls'], default-features = false }
 rfd = { optional = true, version = "0.17.2" }
 pktmon = { optional = true, version = "0.6.2", features = ["tokio"] }
 windows = { optional = true, version = "0.62" }
@@ -88,7 +92,8 @@ winres = "0.1.12"
 overflow-checks = false
 
 # Image decoding unoptimized is slow enough to notice: a large background took over ten seconds
-# to show in a debug build. The codecs, and Rune for its mip maps, are optimized even there
+# to show in a debug build. The codecs (JPEG XL decoding a portrait took twelve seconds), and Rune
+# for its mip maps, are optimized even there
 [profile.dev.package.image]
 opt-level = 3
 [profile.dev.package.zune-jpeg]
@@ -104,6 +109,22 @@ opt-level = 3
 [profile.dev.package.qoi]
 opt-level = 3
 [profile.dev.package.rune]
+opt-level = 3
+[profile.dev.package.jxl-bitstream]
+opt-level = 3
+[profile.dev.package.jxl-coding]
+opt-level = 3
+[profile.dev.package.jxl-color]
+opt-level = 3
+[profile.dev.package.jxl-frame]
+opt-level = 3
+[profile.dev.package.jxl-grid]
+opt-level = 3
+[profile.dev.package.jxl-modular]
+opt-level = 3
+[profile.dev.package.jxl-render]
+opt-level = 3
+[profile.dev.package.jxl-vardct]
 opt-level = 3
 
 [profile.release]
@@ -128,9 +149,25 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.rune]
 opt-level = 3
+[profile.release.package.jxl-bitstream]
+opt-level = 3
+[profile.release.package.jxl-coding]
+opt-level = 3
+[profile.release.package.jxl-color]
+opt-level = 3
+[profile.release.package.jxl-frame]
+opt-level = 3
+[profile.release.package.jxl-grid]
+opt-level = 3
+[profile.release.package.jxl-modular]
+opt-level = 3
+[profile.release.package.jxl-render]
+opt-level = 3
+[profile.release.package.jxl-vardct]
+opt-level = 3
 
 [features]
-default = ["pcap", "stream", "warps"]
+default = ["pcap", "stream", "warps", "self-update"]
 gui = [
     "stream",
     "warps",
@@ -138,6 +175,7 @@ gui = [
     "dep:rune-kit",
     "dep:png",
     "dep:image",
+    "dep:jxl-oxide",
     "dep:sha2",
     "dep:rfd",
     "windows/Win32_Foundation",
@@ -165,16 +203,19 @@ tzsp = [
     "dep:nom",
     "dep:tokio-util"
 ]
+self-update = [
+    "dep:self_update"
+]
 
 # Rune builds on patched copies of these, and Cargo doesn't take a dependency's patches: an app
 # that depends on Rune patches them too, from the same Rune (Rune's README, "Depending on Rune").
 # winit and sctk-adwaita go together
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "048528dc35f0a7499887f334330fd9704cdd8e51" }
+wgpu-hal = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
+naga = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
+winit = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
+sctk-adwaita = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
+parley_engine = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
+accesskit_windows = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
+accesskit_atspi_common = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
+accesskit_macos = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }

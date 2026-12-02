@@ -15,7 +15,7 @@ mod websocket;
 #[cfg(feature = "gui")]
 mod rgui;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "self-update"))]
 mod update;
 
 #[cfg(pktmon_only)]
@@ -225,7 +225,7 @@ async fn run(args: Args) {
 
     // Only self update on Windows, since that's the only platform we ship releases for
     // In GUI mode, the update check is handled by the GUI after it launches
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "self-update"))]
     if !gui_mode
         && !args.no_update
         && !std::env::var("NO_SELF_UPDATE").is_ok_and(|v| v == "1")

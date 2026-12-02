@@ -206,6 +206,8 @@ impl Tap {
 
     /// How long to wait before reopening the tap after it ends, or `None` if it's done for good
     fn reopen_delay(&self) -> Option<std::time::Duration> {
+        use std::time::Duration;
+
         match self {
             // Device captures shouldn't end, give whatever went wrong a moment to recover
             #[cfg(feature = "pcap")]

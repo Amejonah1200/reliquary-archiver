@@ -67,4 +67,4 @@ COPY --from=build /bin/reliquary-archiver /bin/
 
 # Start the application.
 ENTRYPOINT [""]
-CMD ["/bin/reliquary-archiver", "-s", "--pcap-file-live", "-"]
+CMD ["/bin/reliquary-archiver", "-s", "--tzsp-address", "0.0.0.0"]
