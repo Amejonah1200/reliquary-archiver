@@ -12,13 +12,14 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Debug, Display};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::sync::mpsc;
 use tokio_stream::StreamMap;
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
-use tracing::instrument;
+use tracing::{debug, instrument};
 
 #[cfg(all(windows, feature = "pktmon"))]
 pub mod pktmon;
@@ -31,6 +32,9 @@ pub mod pipe;
 
 #[cfg(feature = "pcap")]
 pub mod pcap;
+
+#[cfg(feature = "tzsp")]
+pub mod tzsp;
 
 /// The UDP ports the game talks to its servers on
 const GAME_PORTS: (u16, u16) = (23301, 23302);
@@ -103,6 +107,8 @@ pub enum Tap {
     /// Read pcap data as it's written to a pipe or fifo
     #[cfg(feature = "pcap-parser")]
     PcaparsePipe(PathBuf),
+    #[cfg(feature = "tzsp")]
+    TZSP { bind_address: String, port: u16 },
 }
 
 /// A recorded capture, read once from start to end
@@ -133,6 +139,7 @@ impl SourceSpec {
 
     /// Start reading packets from the source
     pub fn open(&self) -> Result<PacketStream> {
+        debug!("opening tap packet");
         match self {
             SourceSpec::Tap(tap) => Ok(tap.open()),
             SourceSpec::Replay(replay) => replay.open(),
@@ -164,11 +171,14 @@ impl Tap {
         let tap = self.clone();
         async_stream::stream! {
             loop {
+                debug!("opening tap packet once");
                 match tap.open_once() {
                     Ok(mut packets) => {
+                        debug!("awaiting next packets");
                         while let Some(packet) = packets.next().await {
                             yield packet;
                         }
+                        debug!("tap packets done");
 
                         let Some(delay) = tap.reopen_delay() else {
                             tracing::info!("capture finished");
@@ -206,7 +216,9 @@ impl Tap {
             #[cfg(feature = "pcap")]
             Tap::PcapPipe(path) => pipe::is_named_pipe(path).then_some(Duration::ZERO),
             #[cfg(feature = "pcap-parser")]
-            Tap::PcaparsePipe(_) => Some(Duration::ZERO),
+            Tap::PcaparsePipe(_) => None,
+            #[cfg(feature = "tzsp")]
+            Tap::TZSP { .. } => None,
         }
     }
 
@@ -221,8 +233,11 @@ impl Tap {
             Tap::PcapPipe(path) => Box::new(pcap::PcapFileSource::new(path.clone())),
             #[cfg(feature = "pcap-parser")]
             Tap::PcaparsePipe(path) => Box::new(pcap_file::PcapFile::new(path.clone())),
+            #[cfg(feature = "tzsp")]
+            Tap::TZSP { bind_address, port } => Box::new(tzsp::ZTSPSocket::new(bind_address.clone(), *port)),
         };
 
+        debug!("opening tap packet once");
         source.open()
     }
 }

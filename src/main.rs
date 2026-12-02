@@ -102,7 +102,17 @@ struct Args {
 
     /// Continues reading from replay even if all of the export is ready (mainly used for debugging)
     #[arg(short, long)]
-    keep_reading: bool
+    keep_reading: bool,
+
+    /// Starts an udp socket at this bind address to listen for incoming tzsp packets
+    #[cfg(feature = "tzsp")]
+    #[arg(long)]
+    tzsp_address: Option<String>,
+
+    /// UDP port for TZSP UDP socket
+    #[cfg(feature = "tzsp")]
+    #[arg(long, default_value = "37008")]
+    tzsp_port: u16,
 }
 
 #[cfg(not(any(feature = "pktmon", feature = "pcap", feature = "pcap-parser")))]

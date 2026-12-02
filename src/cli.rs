@@ -59,6 +59,15 @@ impl TryFrom<&Args> for SourceSpec {
             });
         }
 
+        #[cfg(feature = "tzsp")]
+        if let Some(tzsp_address) = &args.tzsp_address {
+            return Ok(Tap::TZSP {
+                bind_address: tzsp_address.clone(),
+                port: args.tzsp_port,
+            }
+            .into());
+        }
+
         // pcap is preferred when both backends are built in
         #[cfg(feature = "pcap")]
         return Ok(Tap::Pcap.into());
