@@ -1,7 +1,7 @@
 // From <https://web.archive.org/web/20050404125022/http://www.networkchemistry.com/support/appnotes/an001_tzsp.html>
 
 use async_stream::stream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use nom::combinator::{eof, fail};
 use nom::{Finish, IResult, Parser, bits, bytes, number};
 use tokio::net::UdpSocket;
@@ -10,45 +10,44 @@ use tracing::{debug, info, trace};
 
 use crate::capture::{BoxError, CaptureError, Packet, PacketSource, PacketStream};
 
-pub struct ZTSPSocket {
+pub struct TZSPSocket {
     listen_address: String,
     port: u16,
 }
 
-impl ZTSPSocket {
+impl TZSPSocket {
     pub(crate) fn new(listen_address: String, port: u16) -> Self {
-        ZTSPSocket { listen_address, port }
+        TZSPSocket { listen_address, port }
     }
 }
 
-impl PacketSource for ZTSPSocket {
+impl PacketSource for TZSPSocket {
     fn open(self: Box<Self>) -> crate::capture::Result<PacketStream> {
-        Ok(Box::pin(
-            stream! {
-                yield UdpSocket::bind((self.listen_address, self.port)).await.expect("Failed to bind");
-            }.boxed()
-            .flat_map(|socket| {
-                info!("TZSP listener bound to {}", socket.local_addr().unwrap());
-                tokio_util::udp::UdpFramed::new(socket, BytesCodec::new())
-                    .boxed()
-                    .map_err(BoxError::from)
-                    .map_err(CaptureError::Device)
-                    .try_filter_map(async |(bytes, addr)| {
-                        debug!("Got packet from {} of {} bytes", addr, bytes.len());
-                        match Frame::from_bytes(&bytes).map_err(CaptureError::Capture).map(|f| {
-                            f.packet_data.map(|data| Packet {
-                                source_id: 0,
-                                data: data.into(),
-                            })
-                        }) {
-                            Ok(Some(packet)) => Ok(Some(packet)),
-                            Err(err) => Err(err),
-                            _ => Ok(None),
-                        }
+        Ok(futures::stream::once(async move {
+            let socket = match UdpSocket::bind((self.listen_address, self.port))
+                .await
+                .map_err(CaptureError::device)
+            {
+                Ok(s) => s,
+                Err(err) => return futures::stream::once(async { Err(err) }).boxed(),
+            };
+            info!("TZSP listener bound to {}", socket.local_addr().unwrap());
+            tokio_util::udp::UdpFramed::new(socket, BytesCodec::new())
+                .boxed()
+                .map_err(CaptureError::device)
+                .try_filter_map(async |(bytes, addr)| {
+                    trace!("Got packet from {} of {} bytes", addr, bytes.len());
+                    Frame::from_bytes(&bytes).map_err(CaptureError::Capture).map(|f| {
+                        f.packet_data.map(|data| Packet {
+                            source_id: 0,
+                            data: data.into(),
+                        })
                     })
-                    .boxed()
-            }).boxed()
-        ))
+                })
+                .boxed()
+        })
+        .flatten()
+        .boxed())
     }
 }
 

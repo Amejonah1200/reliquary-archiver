@@ -69,6 +69,13 @@ impl Error for CaptureError {
     }
 }
 
+impl CaptureError {
+    #[inline]
+    pub fn device<E: Error + Send + Sync + 'static>(err: E) -> CaptureError {
+        CaptureError::Device(BoxError::from(err))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, CaptureError>;
 
 /// Represents a captured network packet (an Ethernet frame)
@@ -234,7 +241,7 @@ impl Tap {
             #[cfg(feature = "pcap-parser")]
             Tap::PcaparsePipe(path) => Box::new(pcap_file::PcapFile::new(path.clone())),
             #[cfg(feature = "tzsp")]
-            Tap::TZSP { bind_address, port } => Box::new(tzsp::ZTSPSocket::new(bind_address.clone(), *port)),
+            Tap::TZSP { bind_address, port } => Box::new(tzsp::TZSPSocket::new(bind_address.clone(), *port)),
         };
 
         debug!("opening tap packet once");
