@@ -1,12 +1,11 @@
 // From <https://web.archive.org/web/20050404125022/http://www.networkchemistry.com/support/appnotes/an001_tzsp.html>
 
-use async_stream::stream;
-use futures::{FutureExt, StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt};
 use nom::combinator::{eof, fail};
 use nom::{Finish, IResult, Parser, bits, bytes, number};
 use tokio::net::UdpSocket;
 use tokio_util::codec::BytesCodec;
-use tracing::{debug, info, trace};
+use tracing::{info, trace};
 
 use crate::capture::{BoxError, CaptureError, Packet, PacketSource, PacketStream};
 
