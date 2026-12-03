@@ -48,25 +48,6 @@ pcap = { optional = true, git = "https://github.com/rust-pcap/pcap", rev = "f347
 pcaparse = { optional = true, git = "https://github.com/traceflight/pcaparse.git", rev = "f6d0e853d959a4243ad87605425f357cad2e417a", features = ["async-trait", "tokio", "tokio-byteorder"] }
 raxis = { optional = true, git = "https://github.com/emmachase/raxis", rev = "662f22f2ef1c689478a1bb715902120200bd34ce", features = ["tokio"] }
 nom = { optional = true, version = "8.0.0" }
-# Rune from our fork (emmachase/rune, its `resize-overlay` branch): upstream `dev` at 95ec635ef plus
-# the resize overlay on Windows (anomalyco/rune#2113). Every Rune line (here and in
-# `[patch.crates-io]`) takes the same rev. Back to anomalyco/rune once the overlay lands upstream
-rune = { optional = true, git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00", default-features = false, features = [
-    "accessibility",
-    "dbus",
-    "embedded-fonts",
-    "native-file-dialog",
-    # SVG backgrounds, which the background picker offers
-    "svg",
-] }
-rune-kit = { optional = true, git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
-png = { optional = true, version = "0.18" }
-# Decodes custom backgrounds (Rune decodes with it too); QOI keeps their scaled copies
-image = { optional = true, version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "qoi"] }
-# Decodes the warp art, which hsr-warp-art keeps as JPEG XL
-jxl-oxide = { optional = true, version = "0.12", default-features = false }
-# Checks downloaded warp art against the SHA-256 its manifest gives
-sha2 = { optional = true, version = "0.11" }
 
 [target.'cfg(windows)'.dependencies]
 self_update = { optional = true, version = "0.44.0", features = ['ureq', 'rustls'], default-features = false }
@@ -91,99 +72,20 @@ winres = "0.1.12"
 # to circumvent the addition that happens in the kcp library
 overflow-checks = false
 
-# Image decoding unoptimized is slow enough to notice: a large background took over ten seconds
-# to show in a debug build. The codecs (JPEG XL decoding a portrait took twelve seconds), and Rune
-# for its mip maps, are optimized even there
-[profile.dev.package.image]
-opt-level = 3
-[profile.dev.package.zune-jpeg]
-opt-level = 3
-[profile.dev.package.zune-core]
-opt-level = 3
-[profile.dev.package.png]
-opt-level = 3
-[profile.dev.package.fdeflate]
-opt-level = 3
-[profile.dev.package.image-webp]
-opt-level = 3
-[profile.dev.package.qoi]
-opt-level = 3
-[profile.dev.package.rune]
-opt-level = 3
-[profile.dev.package.jxl-bitstream]
-opt-level = 3
-[profile.dev.package.jxl-coding]
-opt-level = 3
-[profile.dev.package.jxl-color]
-opt-level = 3
-[profile.dev.package.jxl-frame]
-opt-level = 3
-[profile.dev.package.jxl-grid]
-opt-level = 3
-[profile.dev.package.jxl-modular]
-opt-level = 3
-[profile.dev.package.jxl-render]
-opt-level = 3
-[profile.dev.package.jxl-vardct]
-opt-level = 3
-
 [profile.release]
 opt-level = "z"         # optimize for size
 lto = true
 overflow-checks = false # see comment above
 
-# Size optimization makes image decoding several times slower; a background took two seconds
-[profile.release.package.image]
-opt-level = 3
-[profile.release.package.zune-jpeg]
-opt-level = 3
-[profile.release.package.zune-core]
-opt-level = 3
-[profile.release.package.png]
-opt-level = 3
-[profile.release.package.fdeflate]
-opt-level = 3
-[profile.release.package.image-webp]
-opt-level = 3
-[profile.release.package.qoi]
-opt-level = 3
-[profile.release.package.rune]
-opt-level = 3
-[profile.release.package.jxl-bitstream]
-opt-level = 3
-[profile.release.package.jxl-coding]
-opt-level = 3
-[profile.release.package.jxl-color]
-opt-level = 3
-[profile.release.package.jxl-frame]
-opt-level = 3
-[profile.release.package.jxl-grid]
-opt-level = 3
-[profile.release.package.jxl-modular]
-opt-level = 3
-[profile.release.package.jxl-render]
-opt-level = 3
-[profile.release.package.jxl-vardct]
-opt-level = 3
-
 [features]
 default = ["pcap", "stream", "warps", "self-update"]
 gui = [
     "stream",
-    "warps",
-    "dep:rune",
-    "dep:rune-kit",
-    "dep:png",
-    "dep:image",
-    "dep:jxl-oxide",
-    "dep:sha2",
+    "dep:raxis",
     "dep:rfd",
     "windows/Win32_Foundation",
     "windows/Win32_System_Console",
-    "windows/Win32_System_LibraryLoader",
     "windows/Win32_System_Registry",
-    "windows/Win32_UI_Shell",
-    "windows/Win32_UI_WindowsAndMessaging",
     "windows-registry"
 ]
 stream = ["dep:axum"]
