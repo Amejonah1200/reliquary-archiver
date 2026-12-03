@@ -8,14 +8,18 @@
 //! and done in place; reading and writing files is handed to tokio's blocking threads.
 
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures::io::Cursor;
+use futures::{StreamExt, TryStream, TryStreamExt};
 use jiff::{SignedDuration, Timestamp};
 use reliquary_archiver::export::database::get_database;
 use reliquary_archiver::export::fribbels::CaptureEvent;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -78,21 +82,11 @@ pub enum Command {
     /// An authkey from a link the user pasted
     UseLink(String),
     /// Import a Star Rail Station backup into the account, from the named profile or the one that fits
-    ImportSrs {
-        path: PathBuf,
-        uid: u32,
-        profile: Option<String>,
-    },
+    ImportSrs { path: Vec<u8>, uid: u32, profile: Option<String> },
     /// Write the account's whole history to a CSV file
-    ExportCsv {
-        path: PathBuf,
-        uid: u32,
-    },
+    ExportCsv { path: PathBuf, uid: u32 },
     /// Import the pulls in a CSV file into the account
-    ImportCsv {
-        path: PathBuf,
-        uid: u32,
-    },
+    ImportCsv { path: Vec<u8>, uid: u32 },
     /// Report the account
     Show(u32),
     /// Pin a correction to the pull in row `anchor` of the account's `pool` ([`super::stats::POOL_START`]
@@ -126,7 +120,6 @@ pub enum Update {
     Notice(Notice),
     /// The backup has several profiles and none clearly is the account
     ChooseProfile {
-        path: PathBuf,
         uid: u32,
         profiles: Vec<ProfileChoice>,
     },
@@ -629,12 +622,9 @@ impl Worker {
         self.full_pending.remove(&uid);
     }
 
-    async fn import_srs(&mut self, path: PathBuf, uid: u32, profile: Option<String>) {
+    pub async fn import_srs(&mut self, content: Vec<u8>, uid: u32, profile: Option<String>) {
         self.busy(Some("Reading the backup…".into()));
-        let profiles = {
-            let path = path.clone();
-            blocking(move || srs::read(&path)).await
-        };
+        let profiles = srs::read(Cursor::new(content.as_slice())).await;
         self.busy(None);
         let profiles = match profiles {
             Ok(profiles) if !profiles.is_empty() => profiles,
@@ -663,7 +653,7 @@ impl Worker {
                     fits: p.fits(uid),
                 })
                 .collect();
-            (self.report)(Update::ChooseProfile { path, uid, profiles });
+            (self.report)(Update::ChooseProfile { uid, profiles });
             return;
         };
         if !chosen.fits(uid) {
@@ -728,20 +718,20 @@ impl Worker {
                 info!(uid, pulls = pulls.len(), "exported the warps as CSV");
                 self.notice(Notice::Exported { pulls: pulls.len(), path });
             }
-            Err(e) => self.notice(Notice::ExportFailed { path, error: e.to_string() }),
+            Err(e) => self.notice(Notice::ExportFailed {
+                path,
+                error: e.to_string(),
+            }),
         }
     }
 
-    async fn import_csv(&mut self, path: PathBuf, uid: u32) {
-        let text = {
-            let path = path.clone();
-            blocking(move || std::fs::read_to_string(path)).await
-        };
+    pub async fn import_csv(&mut self, path: Vec<u8>, uid: u32) {
+        let text = String::from_utf8(path);
         let text = match text {
             Ok(text) => text,
             Err(e) => {
                 return self.notice(Notice::Unreadable {
-                    path: Some(path),
+                    path: None,
                     error: e.to_string(),
                 });
             }
@@ -990,6 +980,8 @@ fn key_state(key: &StoredKey) -> KeyState {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use tokio::fs::File;
+
     #[test]
     fn the_version_headline_is_featured_through_both_halves() {
         use super::{RunningBanner, featured_first};
@@ -1048,8 +1040,9 @@ mod tests {
         assert_eq!(super::next_look(at(pulled), at(13 * 3600)), at(14 * 3600));
     }
 
-    use super::*;
     use reliquary_archiver::export::fribbels;
+
+    use super::*;
     use crate::warps::stats::{Featured, RateUps};
 
     #[tokio::test]
@@ -1080,10 +1073,10 @@ mod tests {
                 Store::open_in_memory().unwrap(),
                 Arc::new(move |update| {
                     if let Update::Notice(notice) = update {
-                        heard
-                            .lock()
-                            .unwrap()
-                            .push((format!("{}: {}", notice.title(), notice.detail().unwrap_or_default()), notice.tone().is_error()));
+                        heard.lock().unwrap().push((
+                            format!("{}: {}", notice.title(), notice.detail().unwrap_or_default()),
+                            notice.tone().is_error(),
+                        ));
                     }
                 }),
             )
@@ -1113,22 +1106,23 @@ mod tests {
         .await;
 
         let mut into = worker(&notices);
+        let data = {
+            let mut v = vec![];
+            File::open(path.clone()).await.unwrap().read(&mut v).await.unwrap();
+            v
+        };
         into.handle(Command::ImportCsv {
-            path: path.clone(),
+            path: data.clone(),
             uid: UID,
         })
         .await;
         into.handle(Command::ImportCsv {
-            path: path.clone(),
+            path: data.clone(),
             uid: UID,
         })
         .await;
         // Another account's warps are turned away
-        into.handle(Command::ImportCsv {
-            path: path.clone(),
-            uid: UID + 1,
-        })
-        .await;
+        into.handle(Command::ImportCsv { path: data, uid: UID + 1 }).await;
         let _ = std::fs::remove_file(&path);
 
         let mut kept = into.store.pulls(UID).unwrap();
@@ -1199,7 +1193,11 @@ mod tests {
 
         let mut into = Worker::new(Store::open_in_memory().unwrap(), Arc::new(|_| {}));
         into.handle(Command::ImportCsv {
-            path: path.clone(),
+            path: {
+                let mut v = vec![];
+                File::open(path.clone()).await.unwrap().read(&mut v).await.unwrap();
+                v
+            },
             uid: UID,
         })
         .await;
@@ -1210,9 +1208,14 @@ mod tests {
             pulls.sort_by_key(Pull::sort_key);
             let refs: Vec<&Pull> = pulls.iter().collect();
             let db = get_database();
-            let stats = pool_stats(Pool::Character, &refs, &store.rate_ups().unwrap(), &Default::default(), true, |item| {
-                db.warp_item_rarity(item)
-            });
+            let stats = pool_stats(
+                Pool::Character,
+                &refs,
+                &store.rate_ups().unwrap(),
+                &Default::default(),
+                true,
+                |item| db.warp_item_rarity(item),
+            );
             stats.recent.iter().map(|r| r.outcome).collect::<Vec<_>>()
         };
         assert_eq!(outcomes(&into.store), outcomes(&from.store));
@@ -1230,10 +1233,7 @@ mod tests {
                 banner: None,
                 items: items
                     .into_iter()
-                    .map(|item_id| fribbels::PulledItem {
-                        item_id,
-                        rarity: Some(3),
-                    })
+                    .map(|item_id| fribbels::PulledItem { item_id, rarity: Some(3) })
                     .collect(),
             };
             store.record_live(UID, &request).unwrap();

@@ -37,12 +37,12 @@ reliquary = { git = "https://github.com/IceDynamix/reliquary", tag = "v25.0.1", 
 ] }
 tokio = { version = "1.44.2", features = ["full"] }
 tokio-stream = { version = "0.1.17", features = ["sync"] }
-tokio-util = { optional = true, version = "0.7.20", features = ["codec", "net"] }
+tokio-util = { optional = true, version = "0.7.20", features = ["codec", "net", "compat"] }
 futures = { version = "0.3.31" }
 serde_with = "3.12.0"
 open = "5.3.2"
 tracing-log = "0.2.0"
-axum = { optional = true, version = "0.8.3", features = ["ws", "tracing"] }
+axum = { optional = true, version = "0.8.3", features = ["ws", "tracing", "multipart"] }
 # unreleased 3.0: sets immediate mode on Windows (rust-pcap/pcap#381) and reports a vanished interface as its own error
 pcap = { optional = true, git = "https://github.com/rust-pcap/pcap", rev = "f3476f62e45740e84595754386612f4e354d152a", features = ["capture-stream"] }
 pcaparse = { optional = true, git = "https://github.com/traceflight/pcaparse.git", rev = "f6d0e853d959a4243ad87605425f357cad2e417a", features = ["async-trait", "tokio", "tokio-byteorder"] }
@@ -108,16 +108,3 @@ tzsp = [
 self-update = [
     "dep:self_update"
 ]
-
-# Rune builds on patched copies of these, and Cargo doesn't take a dependency's patches: an app
-# that depends on Rune patches them too, from the same Rune (Rune's README, "Depending on Rune").
-# winit and sctk-adwaita go together
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
-naga = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
-winit = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
-sctk-adwaita = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
-parley_engine = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
-accesskit_windows = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
-accesskit_atspi_common = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }
-accesskit_macos = { git = "https://github.com/emmachase/rune", rev = "cbeb7f6597571e73b14dbc767e079d4142cffd00" }

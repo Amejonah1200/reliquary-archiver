@@ -1,23 +1,28 @@
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::io;
+use std::io::ErrorKind;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::routing::get;
-use axum::{Extension, Router};
+use axum::extract::{Multipart, Path};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{BoxError, Extension, Router};
 use futures::lock::Mutex;
 use futures::sink::SinkExt;
 use futures::stream::{SplitSink, StreamExt};
+use futures::{AsyncReadExt, TryStreamExt};
 use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerEvent};
 use serde::Serialize;
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::watch;
+use tokio::sync::{RwLock, broadcast, watch};
 use tokio::task::AbortHandle;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::accounts::{Captured, MultiAccountManager};
+use crate::warps::service::Command::{ImportCsv, ImportSrs};
+use crate::warps::service::WarpService;
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -48,6 +53,8 @@ struct WebSocketServerState {
     selected_account_rx: watch::Receiver<Option<u32>>,
     /// How many clients are connected
     client_count: watch::Sender<usize>,
+    #[cfg(feature = "warps")]
+    warp_service: Option<Arc<RwLock<WarpService>>>,
 }
 
 impl WebSocketServerState {
@@ -88,12 +95,15 @@ pub async fn start_websocket_server(
     manager: Arc<Mutex<MultiAccountManager>>,
     captures: broadcast::Sender<Captured>,
     selected_account_rx: watch::Receiver<Option<u32>>,
+    #[cfg(feature = "warps")] warp_service: Option<Arc<RwLock<WarpService>>>,
 ) -> Result<(), ServerError> {
     let state = Arc::new(WebSocketServerState {
         manager,
         captures,
         selected_account_rx,
         client_count: watch::channel(0).0,
+        #[cfg(feature = "warps")]
+        warp_service,
     });
 
     serve(port, &state).await.map(|_| ())
@@ -158,6 +168,7 @@ fn stop(running: &mut Option<(u16, AbortHandle)>) {
 }
 
 /// Starts serving on `port` (any free one for 0). Returns the port and what stops the server.
+
 async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, AbortHandle), ServerError> {
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
 
@@ -168,7 +179,8 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
     let local_addr = listener.local_addr().map_err(|e| ServerError::Other(e.to_string()))?;
 
     let service = Router::new()
-        .route("/", get((axum::http::StatusCode::OK, "OK")))
+        .route("/", get((StatusCode::OK, "OK")))
+        .route("/accounts/{uid}/pulls", post(pulls_upload_handler))
         .route("/ws", get(ws_handler))
         .layer(Extension(state.clone()))
         .into_make_service();
@@ -185,6 +197,65 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
 
 async fn ws_handler(ws: WebSocketUpgrade, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     ws.on_upgrade(|socket| handle_socket(socket, state))
+}
+async fn pulls_upload_handler(
+    Path(uid): Path<u32>,
+    Extension(state): Extension<Arc<WebSocketServerState>>,
+    mut multipart: Multipart,
+) -> impl axum::response::IntoResponse {
+    let Some(service) = &state.warp_service else { todo!() };
+    let service = service.write().await;
+
+    let mut uploading = false;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, format!("error while reading multipart body: {}", err));
+            }
+            Ok(None) => break,
+        };
+        let Some(name) = field.file_name() else { continue };
+        enum FileType {
+            CSV,
+            SRS,
+        }
+        use FileType::*;
+        let t = if name.ends_with(".csv") {
+            CSV
+        } else if name.starts_with("starrailstation-backup_") && name.ends_with(".dat") {
+            SRS
+        } else {
+            debug!("Unknown file {} to import", name);
+            return (
+                StatusCode::BAD_REQUEST,
+                ".csv file or starrailstation-backup_YYYY-MM-DD.dat file".to_string(),
+            );
+        };
+        let mut read = field
+            .map_err(|e| std::io::Error::new(ErrorKind::Other, BoxError::from(e)))
+            .into_async_read();
+        let mut v = vec![];
+        read.read_to_end(&mut v).await.unwrap();
+
+        match t {
+            CSV => service.send(ImportCsv { uid, path: v }),
+            SRS => service.send(ImportSrs {
+                uid,
+                path: v,
+                profile: None,
+            }),
+        };
+        uploading = true;
+    }
+    if uploading {
+        (StatusCode::CREATED, "Uploading...".to_string())
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            ".csv file or starrailstation-backup_YYYY-MM-DD.dat file".to_string(),
+        )
+    }
 }
 
 async fn send_serialized_message<T: Serialize>(sender: &mut SplitSink<WebSocket, Message>, message: T) -> Result<(), Box<dyn Error>> {
