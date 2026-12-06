@@ -22,10 +22,10 @@ use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::compat::TokioAsyncReadCompatExt;
-use tracing::{error, info, warn};
+use tracing::{error, info, warn, Level};
 
 use super::api::{self, ApiError, Client, HistoryKey};
-pub use super::notice::{Notice, Tone};
+pub use super::notice::Notice;
 use super::reconcile::{LiveKey, group_live, group_requests};
 use super::srs::{self, Profile};
 use super::stats::{Correction, Corrections, Place, PoolStats, RecentPull, pool_stats, recorded_outcomes};
@@ -115,6 +115,7 @@ pub enum Update {
     Busy {
         job: Job,
         what: Option<String>,
+        level: Level
     },
     Notice(Notice),
     /// The backup has several profiles and none clearly is the account
@@ -382,7 +383,7 @@ impl Worker {
         let ends_busy = matches!(command, Command::Sync(_) | Command::FindCachedKey | Command::UseLink(_));
         self.handle_command(command).await;
         if ends_busy {
-            self.busy(None);
+            self.busy(None, Level::DEBUG);
         }
     }
 
@@ -451,9 +452,9 @@ impl Worker {
 
     /// A key whose account isn't known yet: find out whose it is from the history
     async fn adopt_key(&mut self, key: HistoryKey, origin: KeyOrigin) {
-        self.busy(Some("Checking the authkey…".into()));
+        self.busy(Some("Checking the authkey…".into()), Level::DEBUG);
         let result = api::probe(&key).await;
-        self.busy(None);
+        self.busy(None, Level::DEBUG);
         match result {
             Ok(Some(uid)) => self.use_key(uid, &key, origin).await,
             Ok(None) => self.notice(Notice::NoWarps),
@@ -644,9 +645,9 @@ impl Worker {
     }
 
     pub async fn import_srs(&mut self, content: Vec<u8>, uid: u32, profile: Option<String>) {
-        self.busy(Some("Reading the backup…".into()));
+        self.busy(Some("Reading the backup…".into()), Level::DEBUG);
         let profiles = srs::read(Cursor::new(content.as_slice())).await;
-        self.busy(None);
+        self.busy(None, Level::DEBUG);
         let profiles = match profiles {
             Ok(profiles) if !profiles.is_empty() => profiles,
             Ok(_) => return self.notice(Notice::BackupEmpty),
@@ -798,8 +799,8 @@ impl Worker {
         }
     }
 
-    fn busy(&self, what: Option<String>) {
-        (self.report)(Update::Busy { job: self.job, what });
+    fn busy(&self, what: Option<String>, level: Level) {
+        (self.report)(Update::Busy { job: self.job, what, level });
     }
 
     fn notice(&self, notice: Notice) {
@@ -839,7 +840,7 @@ async fn fetch(key: HistoryKey, pools: &[Pool], known: &HashSet<i64>, progress: 
     };
     let busy = |what: Option<String>| {
         if let Some((report, job)) = &progress {
-            report(Update::Busy { job: *job, what });
+            report(Update::Busy { job: *job, what, level: Level::INFO });
         }
     };
     let mut fetched: Vec<Pull> = Vec::new();
@@ -1021,6 +1022,7 @@ mod tests {
 
     use tokio::fs::File;
     use tokio::io::AsyncReadExt;
+    use tracing::Level;
 
     #[test]
     fn the_version_headline_is_featured_through_both_halves() {
@@ -1115,7 +1117,7 @@ mod tests {
                     if let Update::Notice(notice) = update {
                         heard.lock().unwrap().push((
                             format!("{}: {}", notice.title(), notice.detail().unwrap_or_default()),
-                            notice.tone().is_error(),
+                            notice.tone() == Level::ERROR,
                         ));
                     }
                 }),

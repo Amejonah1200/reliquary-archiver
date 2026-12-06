@@ -13,7 +13,7 @@ use reliquary_archiver::export::fribbels::CaptureEvent;
 use reliquary_archiver::export::fribbels::Export;
 use tokio::pin;
 use tokio::sync::RwLock;
-use tracing::{error, info, instrument, warn};
+use tracing::{Level, debug, error, info, instrument, warn};
 
 use crate::Args;
 use crate::accounts::MultiAccountManager;
@@ -22,7 +22,7 @@ use crate::capture::pipe::is_pipe;
 use crate::capture::{Replay, SourceSpec, Tap};
 use crate::session::{CaptureSession, SessionEvent};
 #[cfg(feature = "warps")]
-use crate::warps::service::{Command as WarpCommand, Tone, Update, WarpService};
+use crate::warps::service::{Command as WarpCommand, Update, WarpService};
 
 pub async fn run(args: Args, source: SourceSpec) {
     match capture(&args, &source).await {
@@ -230,11 +230,23 @@ fn log_warp_update(update: Update) {
             let title = notice.title();
             let detail = notice.detail().map(|detail| format!(": {detail}")).unwrap_or_default();
             match notice.tone() {
-                Tone::Info => info!("{title}{detail}"),
-                Tone::Error => warn!("{title}{detail}"),
+                Level::ERROR => error!("{title} {detail}"),
+                Level::WARN => warn!("{title}: {detail}"),
+                Level::INFO => info!("{title}: {detail}"),
+                _ => debug!("{title} {detail}"),
             }
         }
-        Update::Busy { what: Some(what), .. } => tracing::debug!("{what}"),
+        Update::Busy {
+            what: Some(what), level, ..
+        } => {
+            let level = if cfg!(feature = "gui") { Level::DEBUG } else { level };
+            match level {
+                Level::ERROR => error!("{what}"),
+                Level::WARN => warn!("{what}"),
+                Level::INFO => info!("{what}"),
+                _ => debug!("{what}"),
+            }
+        }
         _ => {}
     }
 }
