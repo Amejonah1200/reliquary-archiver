@@ -88,13 +88,13 @@ impl TryFrom<&Args> for SourceSpec {
 async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
     // Warps are kept from live traffic only: a recording's pulls would be kept as made now
     #[cfg(feature = "warps")]
-    let warps = source.is_tap().then(|| {
-        Arc::new(RwLock::new(WarpService::start(
-            &tokio::runtime::Handle::current(),
-            crate::warps::store::default_path(),
-            log_warp_update,
-        )))
-    });
+    let warps = if source.is_tap() {
+        WarpService::start(crate::warps::store::default_path(), log_warp_update)
+            .await
+            .map(|s| Arc::new(RwLock::new(s)))
+    } else {
+        None
+    };
 
     let manager = Arc::new(Mutex::new(MultiAccountManager::new()));
 
@@ -106,7 +106,8 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
         let captures = tokio::sync::broadcast::channel(100).0;
 
         info!("WebSocket server starting on port {}...", args.websocket_port);
-        let server = crate::websocket::start_websocket_server(args.websocket_port, manager.clone(), captures.clone(), selected_rx, warps.clone());
+        let server =
+            crate::websocket::start_websocket_server(args.websocket_port, manager.clone(), captures.clone(), selected_rx, warps.clone());
         if let Err(e) = server.await {
             error!("Could not start the WebSocket server on port {}: {}", args.websocket_port, e);
             return None;

@@ -206,6 +206,7 @@ impl Tap {
 
     /// How long to wait before reopening the tap after it ends, or `None` if it's done for good
     fn reopen_delay(&self) -> Option<std::time::Duration> {
+        #[allow(unused_imports)]
         use std::time::Duration;
 
         match self {
