@@ -90,7 +90,7 @@ gui = [
 ]
 stream = ["dep:axum"]
 # Keeps every warp in a database, synced with the game's history
-warps = ["dep:rusqlite", "dep:lz-str", "dep:reqwest", "dep:rustls", "dep:url", "dep:regex"]
+warps = ["dep:rusqlite", "dep:lz-str", "dep:reqwest", "dep:rustls", "dep:url", "dep:regex", "dep:tokio-util"]
 pcap = ["dep:pcap"]
 pcap-parser = ["dep:pcaparse"]
 pktmon = [

@@ -171,7 +171,6 @@ fn stop(running: &mut Option<(u16, AbortHandle)>) {
 }
 
 /// Starts serving on `port` (any free one for 0). Returns the port and what stops the server.
-
 async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, AbortHandle), ServerError> {
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
 
