@@ -9,12 +9,13 @@ use axum::extract::{Multipart, Path};
 use axum::http::{Response, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
-use axum::{BoxError, Extension, Router};
+use axum::{BoxError, Extension, Json, Router};
 use futures::io::Cursor;
 use futures::lock::Mutex;
 use futures::sink::SinkExt;
 use futures::stream::{SplitSink, StreamExt};
 use futures::{AsyncReadExt, TryStreamExt};
+use jiff::Timestamp;
 use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerEvent};
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -24,7 +25,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::accounts::{Captured, MultiAccountManager};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
-use crate::warps::service::{WarpService, export_csv_from_pulls};
+use crate::warps::service::{WarpService, export_csv_from_pulls, summary};
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -184,7 +185,8 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
     #[cfg(feature = "warps")]
     let service = service
         .route("/accounts/{uid}/pulls", post(pulls_upload_handler))
-        .route("/accounts/{uid}/pulls", get(pulls_download_handler));
+        .route("/accounts/{uid}/pulls/csv", get(pulls_download_handler))
+        .route("/accounts/{uid}/summary", get(summary_download_handler));
     let service = service
         .route("/ws", get(ws_handler))
         .layer(Extension(state.clone()))
@@ -274,10 +276,7 @@ async fn pulls_download_handler(
     let mut pulls = match guard_store.lock().await.pulls(uid) {
         Ok(pulls) => pulls,
         Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(e.to_string())
-                .unwrap();
+            return Response::builder().status(StatusCode::BAD_REQUEST).body(e.to_string()).unwrap();
         }
     };
     let mut str = Cursor::new(vec![]);
@@ -288,6 +287,19 @@ async fn pulls_download_handler(
         .header("Content-Type", "text/csv")
         .body(String::from_utf8(str.into_inner()).unwrap())
         .unwrap()
+}
+
+async fn summary_download_handler(
+    Path(uid): Path<u32>,
+    Extension(state): Extension<Arc<WebSocketServerState>>,
+) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    let service = service.read().await;
+    let guard = service.store.lock().await;
+    match summary(&guard, uid, Timestamp::now()) {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 async fn send_serialized_message<T: Serialize>(sender: &mut SplitSink<WebSocket, Message>, message: T) -> Result<(), Box<dyn Error>> {

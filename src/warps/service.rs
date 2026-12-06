@@ -905,7 +905,7 @@ fn history_complete(account: &AccountState, pulls: &[Pull]) -> bool {
 }
 
 /// How the account stands at `now`
-fn summary(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Result<Summary> {
+pub(crate) fn summary(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Result<Summary> {
     let pulls = store.pulls(uid)?;
     let rate_ups = store.rate_ups()?;
     let refs: Vec<&Pull> = pulls.iter().collect();
