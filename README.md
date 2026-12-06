@@ -48,6 +48,7 @@ Options:
   -p, --websocket-port <PORT>    Port to listen on for the websocket server, [default: 23313]
   -v, --verbose...               How verbose the output should be, can be set up to 3 times. Has no effect if RUST_LOG is set
   -l, --log-path <LOG_PATH>      Path to output log to
+      --json                     Print out all log lines in JSON format instead of the default text format
       --no-update                Don't check for updates, only applicable on Windows
       --always-update            Update without asking for confirmation, only applicable on Windows
       --auth-token <AUTH_TOKEN>  Github Auth token to use when checking for updates, only applicable on Windows

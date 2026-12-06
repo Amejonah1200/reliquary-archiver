@@ -77,6 +77,10 @@ struct Args {
     #[arg(short, long)]
     log_path: Option<PathBuf>,
 
+    /// Print out all log lines in JSON format instead of the default text format
+    #[arg(long)]
+    json: bool,
+
     /// Folder to keep the warp database in, instead of the app's data folder
     #[cfg(feature = "warps")]
     #[arg(long, env = "RELIQUARY_ARCHIVER_DATA_DIR")]
@@ -156,7 +160,7 @@ async fn main() {
 
     let args = parse_args();
 
-    if let Err(e) = logging::tracing_init(args.verbose, args.log_path.as_deref()) {
+    if let Err(e) = logging::tracing_init(args.verbose, args.log_path.as_deref(), args.json) {
         error!("Could not create the log file: {}", e);
         return;
     }
