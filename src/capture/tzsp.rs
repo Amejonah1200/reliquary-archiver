@@ -268,15 +268,6 @@ impl<'a> Frame<'a> {
             .map_err(|e| BoxError::from(format!("Couldn't parse tzsp packet: {:?}", e.code)))?;
         Ok(frame)
     }
-
-    pub fn data_len(&self) -> usize {
-        self.packet_data.map_or(0, |d| d.len())
-    }
-
-    pub fn orig_len(&self) -> usize {
-        // TODO: this could be in TZSP_ORIGINAL_LENGTH (41)
-        self.data_len()
-    }
 }
 
 #[allow(clippy::bool_assert_comparison)]

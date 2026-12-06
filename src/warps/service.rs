@@ -811,7 +811,7 @@ pub async fn export_csv_from_pulls<AW: AsyncWrite + std::marker::Unpin>(
     store: Arc<Mutex<Store>>,
     path: &mut AW,
     uid: u32,
-    pulls: &mut Vec<Pull>,
+    pulls: &mut [Pull],
 ) -> Result<(), tokio::io::Error> {
     let store = store.lock().await;
     pulls.sort_by_key(Pull::sort_key);
@@ -820,13 +820,13 @@ pub async fn export_csv_from_pulls<AW: AsyncWrite + std::marker::Unpin>(
         warn!(%e, "couldn't read what banners feature, exporting without outcomes");
         Default::default()
     });
-    let complete = store.account(uid).is_ok_and(|account| history_complete(&account, &pulls));
+    let complete = store.account(uid).is_ok_and(|account| history_complete(&account, pulls));
     let corrections = store.corrections(uid).unwrap_or_else(|e| {
         warn!(%e, "couldn't read the corrections, exporting without them");
         Default::default()
     });
-    let outcomes = recorded_outcomes(&pulls, &rate_ups, &corrections, complete, |item| db.warp_item_rarity(item));
-    let text = csv::write(&pulls, &outcomes, |item| db.warp_item_name(item));
+    let outcomes = recorded_outcomes(pulls, &rate_ups, &corrections, complete, |item| db.warp_item_rarity(item));
+    let text = csv::write(pulls, &outcomes, |item| db.warp_item_name(item));
     path.write_all(text.as_bytes()).await
 }
 
