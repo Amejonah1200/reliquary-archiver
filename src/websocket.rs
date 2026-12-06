@@ -205,6 +205,8 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
 async fn ws_handler(ws: WebSocketUpgrade, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     ws.on_upgrade(|socket| handle_socket(socket, state))
 }
+
+#[cfg(feature = "warps")]
 async fn pulls_upload_handler(
     Path(uid): Path<u32>,
     Extension(state): Extension<Arc<WebSocketServerState>>,
@@ -266,6 +268,7 @@ async fn pulls_upload_handler(
     }
 }
 
+#[cfg(feature = "warps")]
 async fn pulls_download_handler(
     Path(uid): Path<u32>,
     Extension(state): Extension<Arc<WebSocketServerState>>,
@@ -289,6 +292,7 @@ async fn pulls_download_handler(
         .unwrap()
 }
 
+#[cfg(feature = "warps")]
 async fn summary_download_handler(
     Path(uid): Path<u32>,
     Extension(state): Extension<Arc<WebSocketServerState>>,
