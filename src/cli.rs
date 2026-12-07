@@ -21,11 +21,12 @@ use crate::accounts::MultiAccountManager;
 use crate::capture::pipe::is_pipe;
 use crate::capture::{Replay, SourceSpec, Tap};
 use crate::session::{CaptureSession, SessionEvent};
+use crate::shutdown::Shutdown;
 #[cfg(feature = "warps")]
 use crate::warps::service::{Command as WarpCommand, Notice, Update, WarpService};
 
-pub async fn run(args: Args, source: SourceSpec) {
-    match capture(&args, &source).await {
+pub async fn run(args: Args, source: SourceSpec, shutdown: Shutdown) {
+    match capture(&args, &source, &shutdown).await {
         Some(export) if !args.no_export => write_output(args.output, &export),
         // --no-export: the capture ran, its export is not written
         Some(_) => info!("--no-export given, skipped writing output"),
@@ -87,7 +88,7 @@ impl TryFrom<&Args> for SourceSpec {
 }
 
 #[instrument(skip_all)]
-async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
+async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Option<Export> {
     // Warps are kept from live traffic only: a recording's pulls would be kept as made now
     #[cfg(feature = "warps")]
     let warps = if source.is_tap() {
@@ -150,6 +151,7 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
 
     pin!(
         let timeout_future = maybe_timeout(timeout).fuse();
+        let stopped = shutdown.wait().fuse();
     );
 
     let mut session = CaptureSession::new(manager, true);
@@ -171,6 +173,12 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
             },
 
             _ = timeout_future => break 'recv,
+
+            // Whatever has been read by now is what gets exported, and the warp database is flushed
+            signal = stopped => {
+                info!(signal = %signal, "asked to stop, listening ended");
+                break 'recv;
+            },
         };
 
         for event in session.handle_packet(packet).await {

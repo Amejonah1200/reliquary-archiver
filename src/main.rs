@@ -21,6 +21,7 @@ use reliquary_archiver::export::tracking::Tracking;
 use tracing::{debug, error, info};
 
 use crate::capture::SourceSpec;
+use crate::shutdown::Shutdown;
 
 #[cfg(feature = "stream")]
 mod websocket;
@@ -41,6 +42,7 @@ mod dirs;
 mod logging;
 mod merge;
 mod session;
+mod shutdown;
 mod stall;
 #[allow(dead_code)]
 mod warps;
@@ -328,5 +330,6 @@ async fn run(args: Args) {
         return;
     }
 
-    cli::run(args, source_spec).await;
+    // Headless mode is where a stop signal is listened for. The window is stopped by closing it
+    cli::run(args, source_spec, Shutdown::listening()).await;
 }
