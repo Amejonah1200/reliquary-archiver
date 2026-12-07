@@ -26,7 +26,9 @@ use crate::warps::service::{Command as WarpCommand, Notice, Update, WarpService}
 
 pub async fn run(args: Args, source: SourceSpec) {
     match capture(&args, &source).await {
-        Some(export) => write_output(args.output, &export),
+        Some(export) if !args.no_export => write_output(args.output, &export),
+        // --no-export: the capture ran, its export is not written
+        Some(_) => info!("--no-export given, skipped writing output"),
         None => warn!("skipped writing output"),
     }
 

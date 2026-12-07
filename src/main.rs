@@ -57,6 +57,10 @@ struct Args {
     /// Path to output .json file to, per default: archive_output-%Y-%m-%dT%H-%M-%S.json
     output: Option<PathBuf>,
 
+    /// Don't write the export once the capture ends, only collect what the packets contain
+    #[arg(long)]
+    no_export: bool,
+
     /// Read packets from .pcap file instead of capturing live packets. A pipe, or - for stdin,
     /// is read as packets are written to it
     #[cfg(feature = "pcap")]

@@ -43,6 +43,7 @@ Arguments:
   [OUTPUT]  Path to output .json file to, per default: archive_output-%Y-%m-%dT%H-%M-%S.json
 
 Options:
+      --no-export                Don't write the export once the capture ends, only collect what the packets contain
       --timeout <TIMEOUT>        How long to wait in seconds until timeout is triggered for live captures [default: 120]
   -s, --stream                   Host a websocket server to stream relic/lc updates in real-time. This will disable the timeout
   -p, --websocket-port <PORT>    Port to listen on for the websocket server, [default: 23313]
