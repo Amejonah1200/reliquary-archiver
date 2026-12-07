@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path};
-use axum::http::{Response, StatusCode};
+use axum::http::{Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{BoxError, Extension, Json, Router};
@@ -18,6 +18,8 @@ use futures::{AsyncReadExt, TryStreamExt};
 use jiff::Timestamp;
 use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerEvent};
 use reliquary_archiver::export::tracking;
+#[cfg(feature = "metrics")]
+use reliquary_archiver::metrics;
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{RwLock, broadcast, watch};
@@ -82,6 +84,7 @@ impl WebSocketServerState {
             *clients = clients.saturating_add_signed(change);
             count = *clients;
         });
+        counted!(metrics::websocket_clients(count));
         count
     }
 }
@@ -182,6 +185,8 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
     let local_addr = listener.local_addr().map_err(|e| ServerError::Other(e.to_string()))?;
 
     let service = Router::new().route("/", get((StatusCode::OK, "OK")));
+    #[cfg(feature = "metrics")]
+    let service = service.route("/metrics", get(metrics_handler));
     #[cfg(feature = "warps")]
     let service = service
         .route("/accounts/{uid}/pulls", post(pulls_upload_handler))
@@ -200,6 +205,16 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
     });
 
     Ok((local_addr.port(), task.abort_handle()))
+}
+
+/// Everything counted so far, in the text format Prometheus scrapes. The route is only there when
+/// the `metrics` feature is built in, since without it nothing is counted to serve.
+#[cfg(feature = "metrics")]
+async fn metrics_handler() -> Response<String> {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+        .body(metrics::render())
+        .unwrap()
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {

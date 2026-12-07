@@ -312,7 +312,7 @@ impl OptimizerExporter {
         if banner.is_none() {
             warn!(gacha_id = gacha.gacha_id, "gacha info not found, the optimizer won't get this pull's pity");
         }
-        let items = gacha
+        let items: Vec<PulledItem> = gacha
             .gacha_item_list
             .iter()
             .map(|item| {

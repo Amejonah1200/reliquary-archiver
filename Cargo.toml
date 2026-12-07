@@ -48,6 +48,9 @@ pcap = { optional = true, git = "https://github.com/rust-pcap/pcap", rev = "f347
 pcaparse = { optional = true, git = "https://github.com/traceflight/pcaparse.git", rev = "f6d0e853d959a4243ad87605425f357cad2e417a", features = ["async-trait", "tokio", "tokio-byteorder"] }
 raxis = { optional = true, git = "https://github.com/emmachase/raxis", rev = "662f22f2ef1c689478a1bb715902120200bd34ce", features = ["tokio"] }
 nom = { optional = true, version = "8.0.0" }
+metrics = { version = "0.24", optional = true }
+metrics-prometheus = { version = "0.11.2", optional = true }
+prometheus = { version = "0.14.0", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 self_update = { optional = true, version = "0.44.0", features = ['ureq', 'rustls'], default-features = false }
@@ -78,7 +81,9 @@ lto = true
 overflow-checks = false # see comment above
 
 [features]
-default = ["pcap", "stream", "warps", "self-update"]
+default = ["pcap", "stream", "warps", "metrics", "self-update"]
+# Counts what the capture and the warp database learn, and serves it as Prometheus text
+metrics = ["dep:metrics", "dep:metrics-prometheus", "dep:prometheus"]
 gui = [
     "stream",
     "dep:raxis",

@@ -7,6 +7,9 @@
 //! is carried by its own fields (`name`, `level`, `slot`, `id`), so a deleted light cone is logged
 //! as that light cone, not as a count going down. They are off unless the flag turns them on, and
 //! every helper checks that before logging anything.
+//!
+//! The same changes are counted for `/metrics` before that check, so it keeps adding up whether the
+//! flag was given.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -14,6 +17,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use tracing::info;
 
 use crate::export::fribbels::{Character, LightCone, Material, Relic};
+#[cfg(feature = "metrics")]
+use crate::metrics;
 
 /// The target every accounting line goes to. It matches `reliquary_archiver` by prefix, so it prints
 /// at the usual verbosity, and `RUST_LOG=reliquary_archiver::gacha=warn` can quiet it on its own.
@@ -79,6 +84,7 @@ impl Tracking {
 /// `num` pulls drawn from banner `gacha_id`. `request_no` is the account's warp request counter for
 /// them, when the capture saw it
 pub fn pulls(uid: Option<u32>, gacha_id: u32, num: usize, request_no: Option<u32>) {
+    counted!(metrics::pulls(uid, gacha_id, num));
     if !Tracking::current().tracks_gacha() {
         return;
     }
@@ -91,6 +97,7 @@ pub fn pulls(uid: Option<u32>, gacha_id: u32, num: usize, request_no: Option<u32
 /// One of the `num` pulls drawn from `gacha_id`: item `item_id`, named by the game's data, of the
 /// `rarity` it says. Only with `--log-tracking full`, which accounts for what each pull gave
 pub fn pulled_item(uid: Option<u32>, gacha_id: u32, item_id: u32, name: &str, rarity: Option<u8>) {
+    counted!(metrics::pulled_item(uid, gacha_id, item_id, rarity));
     if !Tracking::current().tracks_items() {
         return;
     }
@@ -103,6 +110,7 @@ pub fn pulled_item(uid: Option<u32>, gacha_id: u32, item_id: u32, name: &str, ra
 /// The account's balance of `currency` is now `num`, moved by `delta`. Without a balance known
 /// before there is nothing to move from, so the line says it is the first one seen
 pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Option<i64>) {
+    counted!(metrics::currency(uid, currency, num, delta));
     if !Tracking::current().tracks_gacha() {
         return;
     }
@@ -115,6 +123,7 @@ pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Optio
 /// What the account holds of one kind, as a baseline for the item lines that follow it. Only with
 /// `--log-tracking full`
 pub fn holdings(uid: Option<u32>, what: &'static str, num: usize) {
+    counted!(metrics::holdings(uid, what, num));
     if !Tracking::current().tracks_items() {
         return;
     }
@@ -123,6 +132,7 @@ pub fn holdings(uid: Option<u32>, what: &'static str, num: usize) {
 
 /// A relic the account gained, changed or lost, named by its set, slot and mainstat
 pub fn relic(uid: Option<u32>, action: &'static str, relic: &Relic) {
+    counted!(metrics::item_changed(uid, "relic", action));
     if !Tracking::current().tracks_items() {
         return;
     }
@@ -145,6 +155,7 @@ pub fn relic(uid: Option<u32>, action: &'static str, relic: &Relic) {
 
 /// A light cone the account gained, changed or lost, named and at the level it now has
 pub fn light_cone(uid: Option<u32>, action: &'static str, cone: &LightCone) {
+    counted!(metrics::item_changed(uid, "light_cone", action));
     if !Tracking::current().tracks_items() {
         return;
     }
@@ -166,6 +177,7 @@ pub fn light_cone(uid: Option<u32>, action: &'static str, cone: &LightCone) {
 
 /// A character the account gained or changed, at the level and eidolon it now has
 pub fn character(uid: Option<u32>, action: &'static str, character: &Character) {
+    counted!(metrics::item_changed(uid, "character", action));
     if !Tracking::current().tracks_items() {
         return;
     }
@@ -186,6 +198,10 @@ pub fn character(uid: Option<u32>, action: &'static str, character: &Character) 
 
 /// A material stack that changed: `num` of `name` the account now has, `delta` how many moved
 pub fn material(uid: Option<u32>, material: &Material, delta: Option<i64>) {
+    // A stack first seen is not a change, so only a moved one is counted
+    if let Some(delta) = delta {
+        counted!(metrics::item_changed(uid, "material", if delta < 0 { "lost" } else { "gained" }));
+    }
     if !Tracking::current().tracks_items() {
         return;
     }
@@ -197,6 +213,7 @@ pub fn material(uid: Option<u32>, material: &Material, delta: Option<i64>) {
 
 /// `num` pulls the capture saw were kept in the warp database, leaving `total` kept for the account
 pub fn pull_recorded(uid: u32, gacha_id: u32, num: usize, total: usize) {
+    counted!(metrics::pull_recorded(uid, num, total));
     if !Tracking::current().tracks_gacha() {
         return;
     }
@@ -206,6 +223,7 @@ pub fn pull_recorded(uid: u32, gacha_id: u32, num: usize, total: usize) {
 /// `num` of the account's pulls the database learned from `source` (`history`, `SRS`, `CSV`):
 /// `added` it never had, `confirmed` live ones that got their ids, leaving `total` kept
 pub fn pulls_merged(uid: u32, source: &'static str, added: usize, confirmed: usize, total: usize) {
+    counted!(metrics::pulls_merged(uid, source, added, confirmed, total));
     if !Tracking::current().tracks_gacha() {
         return;
     }
@@ -214,6 +232,7 @@ pub fn pulls_merged(uid: u32, source: &'static str, added: usize, confirmed: usi
 
 /// `num` live pulls the game's history never recognized were dropped, leaving `total` kept
 pub fn pulls_dropped(uid: u32, num: usize, total: usize) {
+    counted!(metrics::pulls_dropped(uid, num, total));
     if !Tracking::current().tracks_gacha() {
         return;
     }
@@ -222,6 +241,7 @@ pub fn pulls_dropped(uid: u32, num: usize, total: usize) {
 
 /// `num` of the account's pulls were written to `path`
 pub fn pulls_exported(uid: u32, num: usize, path: &Path) {
+    counted!(metrics::pulls_exported(uid, num));
     if !Tracking::current().tracks_gacha() {
         return;
     }
@@ -230,6 +250,7 @@ pub fn pulls_exported(uid: u32, num: usize, path: &Path) {
 
 /// `num` of the account's pulls were sent to whoever asked the web server for them
 pub fn pulls_downloaded(uid: u32, num: usize) {
+    counted!(metrics::pulls_downloaded(uid, num));
     if !Tracking::current().tracks_gacha() {
         return;
     }
@@ -239,6 +260,8 @@ pub fn pulls_downloaded(uid: u32, num: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `with_filter` and `Registry::with` are trait methods, so they need their traits in scope
+    use tracing_subscriber::prelude::*;
 
     /// The mode is one global, so the tests that set it run one at a time
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -176,12 +176,10 @@ pub fn tracing_init(verbose: u8, log_path: Option<&Path>, json: bool) -> io::Res
 
     let (filter, handle) = reload::Layer::new(console_filter(&directives));
     // `--json` prints the console log lines as JSON objects instead of plain text
-    let mut console_log = tracing_subscriber::fmt::layer()
+    let console_log = tracing_subscriber::fmt::layer()
         .with_ansi(false)
-        .with_writer(DualWriter::new(VecWriter, io::stdout())).boxed();
-    if json {
-        console_log = console_log.json().boxed();
-    }
+        .with_writer(DualWriter::new(VecWriter, io::stdout()));
+    let console_log = if json { console_log.json().boxed() } else { console_log.boxed() };
     let console_log = console_log.with_filter(filter);
 
     CONSOLE_FILTER.set(handle).ok();

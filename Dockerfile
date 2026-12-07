@@ -5,7 +5,7 @@ ARG RUST_VERSION=1.99.1
 
 # Name of the compiled binary produced by Cargo (must match Cargo.toml package name).
 ARG APP_NAME=reliquary-archiver
-ARG FEATURES=pcap-parser,stream,tzsp,warps
+ARG FEATURES=pcap-parser,stream,tzsp,warps,metrics
 
 ################################################################################
 # Build stage (DOI Rust image)
