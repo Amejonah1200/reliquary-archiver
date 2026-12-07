@@ -1302,7 +1302,7 @@ mod tests {
         let mut into = worker(&notices);
         let data = {
             let mut v = vec![];
-            File::open(path.clone()).await.unwrap().read(&mut v).await.unwrap();
+            File::open(path.clone()).await.unwrap().read_to_end(&mut v).await.unwrap();
             v
         };
         into.handle(Command::ImportCsv {
@@ -1397,7 +1397,7 @@ mod tests {
         into.handle(Command::ImportCsv {
             path: {
                 let mut v = vec![];
-                File::open(path.clone()).await.unwrap().read(&mut v).await.unwrap();
+                File::open(path.clone()).await.unwrap().read_to_end(&mut v).await.unwrap();
                 v
             },
             uid: UID,

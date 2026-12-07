@@ -2,8 +2,9 @@
 //!
 //! The accounting lines `--log-tracking` asks for say what became of an account one at a time. These
 //! counts say the same thing as numbers a scraper reads: pulls drawn per banner, what an account's
-//! currency and holdings stand at, and what the warp database kept, merged, dropped, exported and
-//! downloaded. Counting is separate from those lines, so it keeps adding up with `--log-tracking` off.
+//! currency and holdings stand at, every stack in its bag of materials, and what the warp database
+//! kept, merged, dropped, exported and downloaded. Counting is separate from those lines, so it keeps
+//! adding up with `--log-tracking` off.
 //!
 //! [`install`] sets up where the numbers go, [`render`] gives them in the format Prometheus scrapes,
 //! and the WebSocket server answers `/metrics` with it. The whole module is the `metrics` feature, so
@@ -13,7 +14,7 @@
 //! ([`preloaded`]), so the exposition says where an account last stood rather than nothing until it
 //! logs in again.
 
-use crate::export::fribbels::ExportState;
+use crate::export::fribbels::{ExportState, Material};
 
 /// What every counter and gauge is called, all prefixed so they don't collide with the metrics of
 /// whatever else reports into the same registry.
@@ -35,6 +36,7 @@ mod names {
     pub const CURRENCY_BALANCE: &str = "reliquary_currency_balance";
     pub const CURRENCY_MOVES_TOTAL: &str = "reliquary_currency_moves_total";
     pub const HOLDINGS: &str = "reliquary_holdings";
+    pub const MATERIAL_COUNT: &str = "reliquary_material_count";
     pub const ITEM_CHANGES_TOTAL: &str = "reliquary_item_changes_total";
     pub const PULLS_KEPT: &str = "reliquary_pulls_kept";
     pub const PULLS_RECORDED_TOTAL: &str = "reliquary_pulls_recorded_total";
@@ -87,6 +89,7 @@ fn describe() {
     metrics::describe_gauge!(names::CURRENCY_BALANCE, "What an account holds of a currency.");
     metrics::describe_counter!(names::CURRENCY_MOVES_TOTAL, "Currency an account gained or spent.");
     metrics::describe_gauge!(names::HOLDINGS, "How many of a kind of item an account holds.");
+    metrics::describe_gauge!(names::MATERIAL_COUNT, "How many of a material the account holds, one line per stack in its bag.");
     metrics::describe_counter!(names::ITEM_CHANGES_TOTAL, "Items an account gained, changed or lost.");
     metrics::describe_gauge!(names::PULLS_KEPT, "Pulls kept for an account in the warp database.");
     metrics::describe_counter!(names::PULLS_RECORDED_TOTAL, "Pulls the capture kept in the warp database.");
@@ -164,7 +167,7 @@ pub fn pulled_item(uid: Option<u32>, gacha_id: u32, item_id: u32, rarity: Option
         "item_id" => item_id.to_string(),
         "rarity" => rarity.map(|rarity| rarity.to_string()).unwrap_or_else(|| UNKNOWN_RARITY.to_string())
     )
-    .increment(1);
+        .increment(1);
 }
 
 /// The account's balance of `currency` is now `num`. `delta` is what moved it, counted as gained or
@@ -180,6 +183,23 @@ pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Optio
 /// How many of one kind of item the account holds
 pub fn holdings(uid: Option<u32>, what: &'static str, num: usize) {
     metrics::gauge!(names::HOLDINGS, "uid" => account(uid), "kind" => what).set(num as f64);
+}
+
+/// The account's whole bag of materials, one gauge per stack. The packet that first shows the bag is
+/// counted like any other, so the exposition says what the account holds from the first inventory it
+/// saw rather than only what later moved. Relics and light cones are left out: each of those is an
+/// individual thing with its own affixes and level, so they are counted by kind, and Credits are the
+/// account's money even though the game sends them in the bag, which is why they are a balance instead
+pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
+    for material in materials.iter().filter(|material| !material.is_credit()) {
+        metrics::gauge!(
+            names::MATERIAL_COUNT,
+            "uid" => account(uid),
+            "id" => material.id.to_string(),
+            "name" => material.name.clone()
+        )
+            .set(material.count as f64);
+    }
 }
 
 /// What the last run left of an account, counted before this run captures anything, so the exposition
@@ -297,6 +317,42 @@ mod tests {
         });
         assert!(report.contains("reliquary_holdings{kind=\"relics\",uid=\"602857786\"} 7"));
         assert!(report.contains("reliquary_item_changes_total{action=\"deleted\",kind=\"light_cone\",uid=\"602857786\"} 1"));
+    }
+
+    #[test]
+    fn the_whole_bag_is_counted_from_the_packet_that_first_shows_it() {
+        let report = counted(|| {
+            material_inventory(
+                Some(602857786),
+                &[
+                    Material { id: 1106, name: "Relic Remains".into(), count: 1_240, expire_time: None },
+                    Material { id: 1202, name: "Destroyed Ruin".into(), count: 0, expire_time: None },
+                    // The bag carries the account's money among its stacks
+                    Material { id: 2, name: "Credit".into(), count: 30_000, expire_time: None },
+                ],
+            );
+        });
+        assert!(report.contains("reliquary_material_count{id=\"1106\",name=\"Relic Remains\",uid=\"602857786\"} 1240"));
+        // A stack the account has none of is still part of its inventory
+        assert!(report.contains("reliquary_material_count{id=\"1202\",name=\"Destroyed Ruin\",uid=\"602857786\"} 0"));
+        // Credits are counted as currency, not as a stack of the bag
+        assert!(!report.contains("reliquary_material_count{name=\"Credit\""));
+        // Nothing knows the account yet, so its bag isn't left uncounted
+        assert!(
+            counted(|| material_inventory(None, &[Material { id: 1106, name: "Relic Remains".into(), count: 4, expire_time: None }]))
+                .contains("reliquary_material_count{id=\"1106\",name=\"Relic Remains\",uid=\"unknown\"} 4")
+        );
+    }
+
+    #[test]
+    fn a_moved_stack_is_counted_at_the_number_it_now_holds() {
+        let report = counted(|| {
+            material_inventory(Some(602857786), &[Material { id: 1106, name: "Relic Remains".into(), count: 1_240, expire_time: None }]);
+            material_inventory(Some(602857786), &[Material { id: 1106, name: "Relic Remains".into(), count: 1_140, expire_time: None }]);
+        });
+        // The gauge says where the stack stands, so the earlier number isn't kept alongside it
+        assert!(report.contains("reliquary_material_count{id=\"1106\",name=\"Relic Remains\",uid=\"602857786\"} 1140"));
+        assert!(!report.contains("} 1240"));
     }
 
     #[test]

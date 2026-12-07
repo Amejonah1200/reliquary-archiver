@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 pub struct Profile {
     pub key: String,
     pub name: String,
-    /// Without a uid, which the profile doesn't know
+    /// Without an uid, which the profile doesn't know
     pub pulls: Vec<Pull>,
     /// What each banner featured, from the outcomes the site recorded
     pub rate_ups: RateUps,
@@ -252,7 +252,7 @@ mod tests {
         let Ok(path) = std::env::var("SRS_BACKUP") else {
             return;
         };
-        let profiles = block_on(async { read(File::open(&path).compat()).await }).unwrap();
+        let profiles = block_on(async { read(File::open(&path).await.unwrap().compat()).await }).unwrap();
         for profile in &profiles {
             println!(
                 "{} {:?}: {} pulls, suffix {:?}, {} banners with rate-ups",

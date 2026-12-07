@@ -9,7 +9,9 @@
 //! every helper checks that before logging anything.
 //!
 //! The same changes are counted for `/metrics` before that check, so it keeps adding up whether the
-//! flag was given.
+//! flag was given. The account's bag of materials is counted that way too: every stack at the number it
+//! now holds, from the packet that first shows it, since `/metrics` reports the inventory rather than
+//! only what moved.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -128,6 +130,14 @@ pub fn holdings(uid: Option<u32>, what: &'static str, num: usize) {
         return;
     }
     info!(target: TARGET, uid, what, num, "holdings");
+}
+
+/// The account's whole bag of materials, every stack at the number it now holds. It goes to `/metrics`
+/// in the packet that first shows the bag too, so the exposition is the inventory rather than only what
+/// later moved; the lines stay per-kind, since naming every stack a login brings is not accounting for
+/// a change. Credits are left out: they are the account's money, counted as currency
+pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
+    counted!(metrics::material_inventory(uid, materials));
 }
 
 /// A relic the account gained, changed or lost, named by its set, slot and mainstat

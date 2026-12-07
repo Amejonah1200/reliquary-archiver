@@ -50,7 +50,8 @@ impl OptimizerExporter {
 
     /// Converts the items and stores them, returning what was stored. `baseline` marks the packet
     /// that first shows the account's holdings, whose items are accounted for by kind rather than one
-    /// by one; in any other packet every item that moved gets a line naming it
+    /// by one; in any other packet every item that moved gets a line naming it. Material stacks are
+    /// counted for `/metrics` in either packet, so the whole bag is there from the first inventory
     fn ingest_items(
         &mut self,
         relics: &[ProtoRelic],
@@ -80,6 +81,9 @@ impl OptimizerExporter {
         }
 
         let materials: Vec<Material> = materials.iter().filter_map(|m| export_proto_material(self.database, m)).collect();
+        // Every stack in the packet is counted at the number the account holds of it, baseline packet
+        // included: `/metrics` gives the whole inventory, relic remains and all
+        tracking::material_inventory(self.uid, &materials);
         for material in &materials {
             // Credits are the account's money, so they are accounted for as currency even in the bag,
             // where the count is where the balance stands rather than what a packet moved
