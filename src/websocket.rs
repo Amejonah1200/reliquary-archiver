@@ -17,6 +17,7 @@ use futures::stream::{SplitSink, StreamExt};
 use futures::{AsyncReadExt, TryStreamExt};
 use jiff::Timestamp;
 use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerEvent};
+use reliquary_archiver::export::tracking;
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{RwLock, broadcast, watch};
@@ -165,7 +166,7 @@ pub fn start_dynamic_websocket_server(
 #[cfg(feature = "gui")]
 fn stop(running: &mut Option<(u16, AbortHandle)>) {
     if let Some((port, handle)) = running.take() {
-        info!("Terminating WebSocket server on 0.0.0.0:{}", port);
+        info!(port, "stopped the WebSocket server");
         handle.abort();
     }
 }
@@ -192,9 +193,9 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
         .into_make_service();
 
     let task = tokio::spawn(async move {
-        info!("Starting WebSocket server on {}", local_addr);
+        info!(addr = %local_addr, "started the WebSocket server");
         if let Err(e) = axum::serve(listener, service).await {
-            error!("WebSocket server on {} stopped: {}", local_addr, e);
+            error!(%e, addr = %local_addr, "the WebSocket server stopped");
         }
     });
 
@@ -235,7 +236,7 @@ async fn pulls_upload_handler(
         } else if name.starts_with("starrailstation-backup_") && name.ends_with(".dat") {
             SRS
         } else {
-            debug!("Unknown file {} to import", name);
+            debug!(file = name, "the upload is not a warp history the imports read");
             return (
                 StatusCode::BAD_REQUEST,
                 ".csv file or starrailstation-backup_YYYY-MM-DD.dat file".to_string(),
@@ -285,6 +286,7 @@ async fn pulls_download_handler(
     export_csv_from_pulls(guard_store, &mut str, uid, &mut pulls)
         .await
         .expect("TODO: panic message");
+    tracking::pulls_downloaded(uid, pulls.len());
     Response::builder()
         .header("Content-Type", "text/csv")
         .body(String::from_utf8(str.into_inner()).unwrap())
@@ -314,7 +316,7 @@ async fn send_serialized_message<T: Serialize>(sender: &mut SplitSink<WebSocket,
 
 async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
     let client_count = state.count_clients(1);
-    info!("New client connected, total clients: {}", client_count);
+    info!(clients = client_count, "client connected");
 
     let (mut sender, mut receiver) = socket.split();
 
@@ -328,7 +330,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
     if let Some(uid) = selected_uid
         && let Err(e) = state.send_initial_scan(uid, &mut sender).await
     {
-        warn!("Failed to send initial state: {}", e);
+        warn!(%e, uid, "could not send the account's initial state");
     }
 
     // Main loop: filter events by selected account and track GUI selection changes
@@ -344,7 +346,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
                         if let Some(message) = OptimizerEvent::project(&event).filter(|_| sent)
                             && let Err(e) = send_serialized_message(&mut sender, message).await
                         {
-                            warn!("Failed to send event to client: {}", e);
+                            warn!(%e, uid, "could not send an event to the client");
                             break;
                         }
                     }
@@ -354,7 +356,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
                         if let Some(uid) = selected_uid
                             && let Err(e) = state.send_initial_scan(uid, &mut sender).await
                         {
-                            warn!("Failed to send initial state after falling behind: {}", e);
+                            warn!(%e, uid, "could not send the account's initial state after it fell behind");
                             break;
                         }
                     }
@@ -369,13 +371,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
                 let new_uid = *account_rx.borrow_and_update();
                 if new_uid != selected_uid {
                     selected_uid = new_uid;
-                    info!("WebSocket switched to account {:?}", selected_uid);
+                    match new_uid {
+                        Some(uid) => info!(uid, "the WebSocket moved to another account"),
+                        None => info!("the WebSocket shows no account"),
+                    }
 
                     // Send initial state for newly selected account
                     if let Some(uid) = selected_uid
                         && let Err(e) = state.send_initial_scan(uid, &mut sender).await
                     {
-                        warn!("Failed to send initial state after selection: {}", e);
+                        warn!(%e, uid, "could not send the account's initial state after switching");
                         break;
                     }
                 }
@@ -384,7 +389,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
             msg = receiver.next() => {
                 if msg.is_none() {
                     // Client disconnected
-                    info!("WebSocket client disconnected");
+                    info!("client disconnected");
                     break;
                 }
             }
@@ -392,5 +397,5 @@ async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
     }
 
     let client_count = state.count_clients(-1);
-    info!("Client disconnected, total clients: {}", client_count);
+    info!(clients = client_count, "client disconnected");
 }

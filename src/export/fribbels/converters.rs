@@ -34,7 +34,7 @@ const RELIC_RARITY_LEVEL_MULTIPLIER: u32 = 3;
 
 fn export_relic_base(db: &Database, tid: u32, main_affix_id: u32, level: u32, sub_affixes: &[RelicAffix]) -> Option<BoxRelic> {
     let Some(relic_config) = db.relic_config.get(&tid) else {
-        warn!("unknown relic, skipping");
+        warn!(item_id = tid, "unknown relic, skipping");
         return None;
     };
 
@@ -141,7 +141,7 @@ pub fn export_substat(db: &Database, rarity: u32, substat: &RelicAffix) -> Optio
 #[instrument(name = "light_cone", skip_all, fields(id = proto.tid))]
 pub fn export_proto_light_cone(db: &Database, proto: &ProtoLightCone) -> Option<LightCone> {
     let Some(cfg) = db.equipment_config.get(&proto.tid) else {
-        warn!("unknown light cone, skipping");
+        warn!(item_id = proto.tid, "unknown light cone, skipping");
         return None;
     };
     let id = cfg.EquipmentID;

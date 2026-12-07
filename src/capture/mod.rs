@@ -190,7 +190,7 @@ impl Tap {
                         if delay.is_zero() {
                             tracing::info!("pipe writer finished, waiting for the next one");
                         } else {
-                            tracing::warn!("capture ended unexpectedly, reopening in {} seconds", delay.as_secs());
+                            tracing::warn!(seconds = delay.as_secs(), "capture ended unexpectedly, reopening");
                             sleep(delay).await;
                         }
                     }
@@ -309,7 +309,7 @@ impl<B: DeviceBackend> PacketSource for DeviceSource<B> {
         let backend = self.0;
 
         if backend.list_devices()?.is_empty() {
-            tracing::warn!("Could not find any network devices");
+            tracing::warn!("could not find any network devices");
         }
 
         // Create a channel to forward packets
@@ -326,7 +326,7 @@ impl<B: DeviceBackend> PacketSource for DeviceSource<B> {
                     // Forward packets from merged stream
                     Some((_, item)) = merged_stream.next() => {
                         if let Err(e) = &item {
-                            tracing::warn!(%e);
+                            tracing::warn!(%e, "a device stream failed");
                         }
 
                         if tx.send(item).is_err() {
@@ -360,9 +360,9 @@ fn add_new_devices<B: DeviceBackend>(backend: &B, streams: &mut StreamMap<String
         Err(e) => {
             let error = e.to_string();
             if errors.list.as_ref() == Some(&error) {
-                tracing::debug!(%error, "Failed to list devices (still failing)");
+                tracing::debug!(%error, "could not list the devices, still failing");
             } else {
-                tracing::warn!(%error, "Failed to list devices");
+                tracing::warn!(%error, "could not list the devices");
                 errors.list = Some(error);
             }
             return;
@@ -370,7 +370,7 @@ fn add_new_devices<B: DeviceBackend>(backend: &B, streams: &mut StreamMap<String
     };
 
     if errors.list.take().is_some() {
-        tracing::info!("Listing devices works again");
+        tracing::info!("listing devices works again");
     }
 
     // Forget devices that are no longer listed, so that if they come back and fail again it gets logged
@@ -387,18 +387,18 @@ fn add_new_devices<B: DeviceBackend>(backend: &B, streams: &mut StreamMap<String
         match B::open_device(&device) {
             Ok(stream) => {
                 if errors.open.remove(&device_name).is_some() {
-                    tracing::info!("Opened device that previously failed: {}", device_name);
+                    tracing::info!(device = device_name, "opened a device that previously failed");
                 } else {
-                    tracing::info!("Discovered new device: {}", device_name);
+                    tracing::info!(device = device_name, "discovered a new device");
                 }
                 streams.insert(device_name, stream);
             }
             Err(e) => {
                 let error = e.to_string();
                 if errors.open.get(&device_name) == Some(&error) {
-                    tracing::debug!(%error, "Could not open device {} (still failing)", device_name);
+                    tracing::debug!(%error, device = device_name, "could not open the device, still failing");
                 } else {
-                    tracing::warn!(%error, "Could not open device {}", device_name);
+                    tracing::warn!(%error, device = device_name, "could not open the device");
                     errors.open.insert(device_name, error);
                 }
             }

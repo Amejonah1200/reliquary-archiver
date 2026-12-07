@@ -18,6 +18,7 @@ use futures::{AsyncWrite, AsyncWriteExt};
 use jiff::{SignedDuration, Timestamp};
 use reliquary_archiver::export::database::get_database;
 use reliquary_archiver::export::fribbels::CaptureEvent;
+use reliquary_archiver::export::tracking;
 use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::Instant;
@@ -312,12 +313,12 @@ impl WarpService {
         .await;
         let (store, worker) = match opened {
             Ok(store) => {
-                info!("keeping warps in {}", path.display());
+                info!(path = %path.display(), "keeping warps");
                 (store.clone(), Worker::new(store, report))
             }
             Err(e) => {
                 report(Update::Unavailable(format!("Couldn't open {}: {e}", path.display())));
-                error!(%e, "opening the warp database stopped");
+                error!(%e, path = %path.display(), "opening the warp database stopped");
                 return None;
             }
         };
@@ -426,17 +427,20 @@ impl Worker {
                 CaptureEvent::Pulled(request) => match {
                     let mut write_guard = self.store.lock().await;
                     let res = write_guard.record_live(uid, &request);
+                    // Where the account's history stands after it, for the accounting line
+                    let total = write_guard.pull_count(uid).unwrap_or(0);
                     drop(write_guard);
-                    res
+                    (res, total)
                 } {
-                    Ok(true) => {
+                    (Ok(true), total) => {
+                        tracking::pull_recorded(uid, request.gacha_id, request.items.len(), total);
                         info!(uid, gacha_id = request.gacha_id, pulls = request.items.len(), "kept a warp");
                         self.schedule(uid).await;
                         self.report_accounts().await;
                         self.show(uid).await;
                     }
-                    Ok(false) => {}
-                    Err(e) => error!(%e, "couldn't keep a warp"),
+                    (Ok(false), _) => {}
+                    (Err(e), _) => error!(%e, uid, "couldn't keep a warp"),
                 },
                 CaptureEvent::WarpAuthkey(authkey) => {
                     info!(uid, "the game handed out a warp history authkey");
@@ -445,7 +449,7 @@ impl Worker {
                 }
                 CaptureEvent::Banners(banners) => {
                     if let Err(e) = self.store.lock().await.save_banners(&banners) {
-                        warn!(%e, "couldn't keep the banners");
+                        warn!(%e, uid, "couldn't keep the banners");
                     }
                 }
                 _ => {}
@@ -475,7 +479,7 @@ impl Worker {
                 correction,
             } => {
                 if let Err(e) = self.store.lock().await.set_correction(uid, pool, anchor, place, &correction) {
-                    error!(%e, "couldn't keep the correction");
+                    error!(%e, uid, "couldn't keep the correction");
                     self.notice(Notice::CorrectionFailed(e.to_string()));
                 }
                 self.show(uid).await;
@@ -498,7 +502,7 @@ impl Worker {
 
     async fn use_key(&mut self, uid: u32, key: &HistoryKey, origin: KeyOrigin) {
         if let Err(e) = self.store.lock().await.set_authkey(uid, key, origin, Timestamp::now()) {
-            error!(%e, "couldn't keep the authkey");
+            error!(%e, uid, "couldn't keep the authkey");
             return;
         }
         self.report_accounts().await;
@@ -593,14 +597,22 @@ impl Worker {
         // The pools fetched before it failed are whole, keep them. The one it failed in isn't:
         // keeping its newest pulls would let the next sync stop at them, short of the rest
         if !fetched.is_empty() {
-            match self.store.lock().await.merge_history(uid, fetched, Sources::API) {
-                Ok(merged) => info!(
-                    uid,
-                    added = merged.added,
-                    confirmed = merged.confirmed,
-                    "kept what synced before the failure"
-                ),
-                Err(e) => error!(%e, "couldn't keep the synced warps"),
+            let kept = {
+                let mut store_write = self.store.lock().await;
+                let merged = store_write.merge_history(uid, fetched, Sources::API);
+                (merged, store_write.pull_count(uid).unwrap_or(0))
+            };
+            match kept {
+                (Ok(merged), total) => {
+                    tracking::pulls_merged(uid, "history", merged.added, merged.confirmed, total);
+                    info!(
+                        uid,
+                        added = merged.added,
+                        confirmed = merged.confirmed,
+                        "kept what synced before the failure"
+                    );
+                }
+                (Err(e), _) => error!(%e, uid, "couldn't keep the synced warps"),
             }
         }
         self.mark_synced(uid, Some(&error.to_string())).await;
@@ -628,14 +640,22 @@ impl Worker {
     }
 
     async fn sync_succeeded(&mut self, uid: u32, fetched: &[Pull], pools: &[Pool], full: bool, quiet: bool) {
-        let mut store_write = self.store.lock().await;
-        let merged = store_write.merge_history(uid, fetched, Sources::API);
-        match store_write.drop_stale_live(uid, pools, shift(Timestamp::now(), -STALE_AFTER)) {
-            Ok(0) => {}
-            Ok(dropped) => warn!(uid, dropped, "dropped live pulls the history never recognized"),
-            Err(e) => warn!(%e, uid, "couldn't drop stale live pulls"),
+        let (merged, dropped, total) = {
+            let mut store_write = self.store.lock().await;
+            let merged = store_write.merge_history(uid, fetched, Sources::API);
+            let dropped = match store_write.drop_stale_live(uid, pools, shift(Timestamp::now(), -STALE_AFTER)) {
+                Ok(dropped) => dropped,
+                Err(e) => {
+                    warn!(%e, uid, "couldn't drop stale live pulls");
+                    0
+                }
+            };
+            (merged, dropped, store_write.pull_count(uid).unwrap_or(0))
+        };
+        if dropped > 0 {
+            tracking::pulls_dropped(uid, dropped, total);
+            warn!(uid, dropped, "dropped live pulls the history never recognized");
         }
-        drop(store_write);
         self.mark_synced(uid, None).await;
         if full {
             self.full_pending.remove(&uid);
@@ -644,6 +664,7 @@ impl Worker {
         self.schedule(uid).await;
         match merged {
             Ok(merged) => {
+                tracking::pulls_merged(uid, "history", merged.added, merged.confirmed, total);
                 info!(uid, added = merged.added, confirmed = merged.confirmed, waiting, "synced warps");
                 if !quiet || merged.added + merged.confirmed > 0 {
                     self.notice(Notice::Synced {
@@ -654,7 +675,7 @@ impl Worker {
                 }
             }
             Err(e) => {
-                error!(%e, "couldn't keep the synced warps");
+                error!(%e, uid, "couldn't keep the synced warps");
                 self.notice(Notice::KeepFailed(e.to_string()));
             }
         }
@@ -718,23 +739,25 @@ impl Worker {
         let mut store_write = self.store.lock().await;
         let merged = store_write.merge_history(uid, &chosen.pulls, Sources::SRS);
         if let Err(e) = store_write.add_rate_ups(&chosen.rate_ups) {
-            warn!(%e, "couldn't keep what the backup tells about banners");
+            warn!(%e, uid, "couldn't keep what the backup tells about banners");
         }
         if merged.is_ok() {
             match store_write.add_corrections_by_id(uid, &chosen.corrections) {
                 Ok(0) => {}
                 Ok(kept) => info!(uid, kept, "kept the pity the backup gives for pulls typed in by hand"),
-                Err(e) => warn!(%e, "couldn't keep the pity the backup gives for pulls typed in by hand"),
+                Err(e) => warn!(%e, uid, "couldn't keep the pity the backup gives for pulls typed in by hand"),
             }
         }
+        let total = store_write.pull_count(uid).unwrap_or(0);
         drop(store_write);
         let imported = merged.is_ok();
         match merged {
             Ok(merged) => {
                 let known = chosen.pulls.len() - merged.added - merged.confirmed;
+                tracking::pulls_merged(uid, "SRS", merged.added, merged.confirmed, total);
                 info!(
                     uid,
-                    profile = chosen.key,
+                    profile = %chosen.key,
                     added = merged.added,
                     "imported a Star Rail Station backup"
                 );
@@ -766,6 +789,7 @@ impl Worker {
         let written = export_csv_from_pulls(self.store.clone(), &mut file, uid, &mut pulls).await;
         match written {
             Ok(()) => {
+                tracking::pulls_exported(uid, pulls.len(), &path);
                 info!(uid, pulls = pulls.len(), "exported the warps as CSV");
                 Some(Notice::Exported { pulls: pulls.len(), path })
             }
@@ -804,12 +828,14 @@ impl Worker {
         let merged = store_write.merge_history(uid, &read.pulls, Sources::CSV);
         let imported = merged.is_ok();
         if let Err(e) = store_write.add_rate_ups(&read.rate_ups) {
-            warn!(%e, "couldn't keep what the CSV tells about banners");
+            warn!(%e, uid, "couldn't keep what the CSV tells about banners");
         }
+        let total = store_write.pull_count(uid).unwrap_or(0);
         drop(store_write);
         match merged {
             Ok(merged) => {
                 let known = read.pulls.len() - merged.added - merged.confirmed;
+                tracking::pulls_merged(uid, "CSV", merged.added, merged.confirmed, total);
                 info!(uid, added = merged.added, "imported warps from a CSV");
                 self.notice(Notice::CsvImported {
                     new: merged.added + merged.confirmed,

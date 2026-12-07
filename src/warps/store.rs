@@ -241,6 +241,13 @@ impl Store {
         rows.filter_map(Result::transpose).collect()
     }
 
+    /// How many pulls the account's history holds, whether or not their ids arrived yet
+    pub fn pull_count(&self, uid: u32) -> rusqlite::Result<usize> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM pulls WHERE uid = ?1", [uid], |row| row.get::<_, i64>(0))
+            .map(|count| count as usize)
+    }
+
     /// Ids the game's history already gave, so a sync can stop where it reaches them
     pub fn history_ids(&self, uid: u32) -> rusqlite::Result<HashSet<i64>> {
         let mut statement = self
@@ -303,11 +310,11 @@ impl Store {
                 })
                 .optional()?
                 .flatten();
-            if counter.is_some_and(|counter| n <= counter) {
+            if let Some(counter) = counter.filter(|&counter| n <= counter) {
                 tracing::warn!(
-                    uid = uid,
-                    n,
-                    ?counter,
+                    uid,
+                    request_no = n,
+                    counter,
                     "the warp request counter went back, keeping the request without it"
                 );
                 request_no = None;

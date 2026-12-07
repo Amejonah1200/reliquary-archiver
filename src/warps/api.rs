@@ -297,7 +297,10 @@ fn to_pull(record: &Record, time_zone: i32) -> Result<Pull, ApiError> {
 /// Tells whether a key works, and whose it is
 pub async fn probe(key: &HistoryKey) -> Result<Option<u32>, ApiError> {
     let account = Client::new(key.clone())?.account().await?;
-    info!(?account, "authkey works");
+    match account {
+        Some(uid) => info!(uid, "authkey works"),
+        None => info!("the authkey works, but it names no account"),
+    }
     Ok(account)
 }
 

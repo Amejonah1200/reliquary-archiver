@@ -22,7 +22,7 @@ use crate::capture::pipe::is_pipe;
 use crate::capture::{Replay, SourceSpec, Tap};
 use crate::session::{CaptureSession, SessionEvent};
 #[cfg(feature = "warps")]
-use crate::warps::service::{Command as WarpCommand, Update, WarpService};
+use crate::warps::service::{Command as WarpCommand, Notice, Update, WarpService};
 
 pub async fn run(args: Args, source: SourceSpec) {
     match capture(&args, &source).await {
@@ -31,7 +31,7 @@ pub async fn run(args: Args, source: SourceSpec) {
     }
 
     if let Some(log_path) = args.log_path {
-        info!("wrote logs to {}", log_path.display());
+        info!(path = %log_path.display(), "wrote logs");
     }
 }
 
@@ -105,11 +105,11 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
         let (selected_tx, selected_rx) = tokio::sync::watch::channel::<Option<u32>>(None);
         let captures = tokio::sync::broadcast::channel(100).0;
 
-        info!("WebSocket server starting on port {}...", args.websocket_port);
+        info!(port = args.websocket_port, "starting the WebSocket server");
         let server =
             crate::websocket::start_websocket_server(args.websocket_port, manager.clone(), captures.clone(), selected_rx, warps.clone());
         if let Err(e) = server.await {
-            error!("Could not start the WebSocket server on port {}: {}", args.websocket_port, e);
+            error!(%e, port = args.websocket_port, "could not start the WebSocket server");
             return None;
         }
 
@@ -127,7 +127,7 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
     let mut packets = match source.open() {
         Ok(packets) => packets.fuse(),
         Err(e) => {
-            error!("Cannot start capturing: {}", e);
+            error!(%e, "cannot start capturing");
             return None;
         }
     };
@@ -135,10 +135,10 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
     let timeout = if !source.is_tap() {
         None
     } else if streaming {
-        info!("WebSocket streaming enabled - capture will run until manually stopped");
+        info!("streaming over the WebSocket, the capture runs until it is stopped manually");
         None
     } else {
-        info!("listening with a timeout of {} seconds...", args.timeout);
+        info!(seconds = args.timeout, "listening with a timeout");
         Some(Duration::from_secs(args.timeout))
     };
 
@@ -158,11 +158,11 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
                 Some(Ok(packet)) => packet,
                 // A tap reopens itself after an error, a recording can't be read any further
                 Some(Err(e)) if source.is_tap() => {
-                    warn!(%e);
+                    warn!(%e, "the capture source failed, reopening");
                     continue 'recv;
                 }
                 Some(Err(e)) => {
-                    warn!(%e);
+                    warn!(%e, "the recording could not be read any further");
                     break 'recv;
                 }
                 None => break 'recv,
@@ -183,7 +183,7 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
                     if let Some((selected, captures)) = &stream {
                         if matches!(captured.event, CaptureEvent::LoggedIn) {
                             selected.send(Some(captured.uid)).ok();
-                            info!(uid = captured.uid, "Auto-selected account for WebSocket streaming");
+                            info!(uid = captured.uid, "selected the account for WebSocket streaming");
                         }
                         captures.send(captured).ok();
                     }
@@ -197,7 +197,8 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
                 }
                 SessionEvent::DecryptionKeyMissing => {
                     warn!(
-                        "This game version is not supported yet. It usually takes a few days for Reliquary Archiver to get updated for new versions. Please try again at a later point."
+                        "this game version is not supported yet, it usually takes a few days for Reliquary Archiver to get updated \
+                         for new versions, try again at a later point"
                     );
                     break 'recv;
                 }
@@ -221,19 +222,34 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
     session.export().await
 }
 
-/// Headless, what the warp service has to say goes to the log
+/// Headless, what the warp service has to say goes to the log. Its notices keep their title as the
+/// message and put everything else, their counts included, into fields
 #[cfg(feature = "warps")]
 fn log_warp_update(update: Update) {
     match update {
-        Update::Unavailable(why) => warn!("not keeping warps: {why}"),
+        Update::Unavailable(reason) => warn!(reason = %reason, "not keeping warps"),
         Update::Notice(notice) => {
-            let title = notice.title();
-            let detail = notice.detail().map(|detail| format!(": {detail}")).unwrap_or_default();
-            match notice.tone() {
-                Level::ERROR => error!("{title} {detail}"),
-                Level::WARN => warn!("{title}: {detail}"),
-                Level::INFO => info!("{title}: {detail}"),
-                _ => debug!("{title} {detail}"),
+            let detail = notice.detail().unwrap_or_default();
+            match &notice {
+                Notice::Synced { added, confirmed, waiting } => info!(added = *added, confirmed = *confirmed, waiting = *waiting, detail = %detail, "{}", notice.title()),
+                Notice::SrsImported { new, known } => info!(new = *new, known = *known, detail = %detail, "{}", notice.title()),
+                Notice::CsvImported { new, known, without_id } => info!(new = *new, known = *known, without_id = *without_id, detail = %detail, "{}", notice.title()),
+                Notice::Exported { pulls, path } => info!(pulls = *pulls, path = %path.display(), detail = %detail, "{}", notice.title()),
+                Notice::KeyOfAnotherAccount { other } => error!(other_uid = *other, detail = %detail, "{}", notice.title()),
+                Notice::ProfileOfAnotherAccount { uid } => error!(uid = *uid, detail = %detail, "{}", notice.title()),
+                Notice::PullsOfAnotherAccount { pull, uid } => error!(pull = *pull, uid = *uid, detail = %detail, "{}", notice.title()),
+                Notice::SyncFailed { error, retrying } => warn!(%error, retrying = *retrying, detail = %detail, "{}", notice.title()),
+                Notice::ExportFailed { path, error } => error!(%error, path = %path.display(), detail = %detail, "{}", notice.title()),
+                Notice::Unreadable { path, error } => match path {
+                    Some(path) => error!(%error, path = %path.display(), detail = %detail, "{}", notice.title()),
+                    None => error!(%error, detail = %detail, "{}", notice.title()),
+                },
+                notice => match notice.tone() {
+                    Level::ERROR => error!(detail = %detail, "{}", notice.title()),
+                    Level::WARN => warn!(detail = %detail, "{}", notice.title()),
+                    Level::INFO => info!(detail = %detail, "{}", notice.title()),
+                    _ => debug!(detail = %detail, "{}", notice.title()),
+                },
             }
         }
         Update::Busy {
@@ -241,10 +257,10 @@ fn log_warp_update(update: Update) {
         } => {
             let level = if cfg!(feature = "gui") { Level::DEBUG } else { level };
             match level {
-                Level::ERROR => error!("{what}"),
-                Level::WARN => warn!("{what}"),
-                Level::INFO => info!("{what}"),
-                _ => debug!("{what}"),
+                Level::ERROR => error!(what = %what, "the warp service is working"),
+                Level::WARN => warn!(what = %what, "the warp service is working"),
+                Level::INFO => info!(what = %what, "the warp service is working"),
+                _ => debug!(what = %what, "the warp service is working"),
             }
         }
         _ => {}
@@ -270,16 +286,16 @@ fn write_output(output: Option<PathBuf>, export: &Export) {
         match write_json(&output_file, export) {
             Ok(()) => {
                 let written_to = output_file.canonicalize().unwrap_or(output_file);
-                info!("wrote output to {}", written_to.display());
+                info!(path = %written_to.display(), "wrote the output");
                 return;
             }
             Err(e) => {
-                error!("Failed to write to {}: {}", output_file.display(), e);
+                error!(%e, path = %output_file.display(), "could not write the output");
 
                 match pick_alternative_path(&default_name) {
                     Some(new_path) => output_file = new_path,
                     None => {
-                        error!("No alternative path selected, aborting write");
+                        error!("no alternative path to write to, aborting");
                         return;
                     }
                 }

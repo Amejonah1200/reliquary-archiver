@@ -136,7 +136,7 @@ impl OptimizerExporter {
 fn parse<T: protobuf::Message>(command: &GameCommand, description: &str) -> Option<T> {
     command
         .parse_proto()
-        .inspect_err(|error| warn!(%error, "could not parse {description} command"))
+        .inspect_err(|error| warn!(%error, command_id = command.command_id, description, "could not parse the command"))
         .ok()
 }
 

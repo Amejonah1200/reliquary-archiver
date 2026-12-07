@@ -102,7 +102,7 @@ impl CaptureSession {
                 return events;
             }
             Err(e) => {
-                warn!(source, %e);
+                warn!(source, %e, "could not decode a packet from this source");
                 events.push(self.network_error_event(e, source));
                 return events;
             }
@@ -177,7 +177,7 @@ impl CaptureSession {
                 self.handle_command(conv_id, command, events).await;
             }
             GamePacket::Commands { conv_id, result: Err(e) } => {
-                warn!(conv_id, %e);
+                warn!(conv_id, %e, "could not decode the command of a packet");
                 events.push(command_error_event(&e));
             }
         }
@@ -201,7 +201,7 @@ impl CaptureSession {
         match error {
             NetworkError::ConnectionPacket(e) => {
                 if let ConnectionPacketError::TransportLayerNotPresent = e {
-                    warn!("This error tends to happen when using VPNs or similar programs. Please disable them and try again.");
+                    warn!("this error tends to happen when using VPNs or similar programs, disable them and try again");
                 }
 
                 // Connection errors are not fatal as all network interfaces are funneled through the same stream
@@ -239,9 +239,9 @@ fn push_stall_change(events: &mut Vec<SessionEvent>, change: Option<StallChange>
     match change {
         Some(StallChange::Stalled) => {
             warn!(
-                "game traffic is still arriving, but nothing could be decoded from it for {} seconds. The capture missed some data, \
-                 so the rest of this login can't be read. Log out to the title screen and log back in to capture again.",
-                STALL_THRESHOLD.as_secs()
+                seconds = STALL_THRESHOLD.as_secs(),
+                "game traffic is still arriving, but nothing could be decoded from it for that long. The capture missed some data, \
+                 so the rest of this login can't be read. Log out to the title screen and log back in to capture again."
             );
             events.push(SessionEvent::Stalled);
         }
@@ -284,7 +284,7 @@ pub async fn export_from_file(replay: crate::capture::Replay) -> Option<Export> 
             Ok(packet) => {
                 session.handle_packet(packet).await;
             }
-            Err(e) => warn!(%e),
+            Err(e) => warn!(%e, "the recording could not be read any further"),
         }
 
         if session.is_initialized().await {

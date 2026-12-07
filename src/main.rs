@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use futures::FutureExt;
+use reliquary_archiver::export::tracking::Tracking;
 use tracing::{debug, error, info};
 
 use crate::capture::SourceSpec;
@@ -31,6 +32,24 @@ mod session;
 mod stall;
 #[allow(dead_code)]
 mod warps;
+
+/// What `--log-tracking` logs as accounting lines, one per change with how much changed as `num`
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum LogTracking {
+    /// Pulls, gacha currency and credits
+    Gacha,
+    /// Those, plus the account's relics, light cones, characters and materials
+    Full,
+}
+
+impl LogTracking {
+    fn tracking(self) -> Tracking {
+        match self {
+            LogTracking::Full => Tracking::Full,
+            LogTracking::Gacha => Tracking::Gacha,
+        }
+    }
+}
 
 #[derive(Parser, Debug, Clone)]
 struct Args {
@@ -80,6 +99,11 @@ struct Args {
     /// Print out all log lines in JSON format instead of the default text format
     #[arg(long)]
     json: bool,
+
+    /// Log every change to the account's gacha currency, pulls and credits as its own line, with
+    /// how much changed as `num`. `full` accounts for relics, light cones, characters and materials too
+    #[arg(long, value_enum)]
+    log_tracking: Option<LogTracking>,
 
     /// Folder to keep the warp database in, instead of the app's data folder
     #[cfg(feature = "warps")]
@@ -155,23 +179,26 @@ async fn main() {
     std::panic::set_hook(Box::new(move |panic_info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
         old_hook(panic_info);
-        error!("Backtrace: {:#?}", backtrace);
+        error!(backtrace = %backtrace, "a panic was caught");
     }));
 
     let args = parse_args();
 
     if let Err(e) = logging::tracing_init(args.verbose, args.log_path.as_deref(), args.json) {
-        error!("Could not create the log file: {}", e);
+        error!(%e, "could not create the log file");
         return;
     }
 
-    debug!(?args);
+    debug!(?args, "the arguments this run was given");
+
+    // The accounting lines the flag asks for are a lib concern, so it lives in the lib's own target
+    Tracking::set(args.log_tracking.map(LogTracking::tracking).unwrap_or(Tracking::Off));
 
     #[cfg(feature = "warps")]
     if let Some(dir) = &args.data_dir
         && let Err(e) = dirs::set_data_dir(dir)
     {
-        error!("Could not use {} as the data folder: {}", dir.display(), e);
+        error!(%e, path = %dir.display(), "could not use this as the data folder");
         return;
     }
 
@@ -235,7 +262,7 @@ async fn run(args: Args) {
         && !std::env::var("NO_SELF_UPDATE").is_ok_and(|v| v == "1")
         && let Err(e) = update::update_interactive(args.auth_token.as_deref(), args.always_update)
     {
-        error!("Failed to update: {}", e);
+        error!(%e, "failed to update");
     }
 
     // The GUI explains why and offers to restart itself, the CLI asks right away
@@ -248,7 +275,7 @@ async fn run(args: Args) {
     let source_spec = match SourceSpec::try_from(&args) {
         Ok(spec) => spec,
         Err(err) => {
-            error!("Cannot start capturing: {}", err);
+            error!(%err, "cannot start capturing");
             return;
         }
     };
@@ -259,7 +286,7 @@ async fn run(args: Args) {
         let tap = match source_spec {
             SourceSpec::Tap(tap) => tap,
             SourceSpec::Replay(_) => {
-                error!("The GUI can't be started with a capture file, open it from the GUI or add --headless");
+                error!("the GUI can't be started with a capture file, open it from the GUI or add --headless");
                 return;
             }
         };
@@ -277,7 +304,7 @@ async fn run(args: Args) {
         if update::should_spawn_after_exit()
             && let Err(e) = update::spawn_updated_version()
         {
-            error!("Failed to spawn updated version: {}", e);
+            error!(%e, "failed to spawn the updated version");
         }
         return;
     }

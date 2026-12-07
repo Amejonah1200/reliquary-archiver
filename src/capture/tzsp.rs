@@ -30,12 +30,12 @@ impl PacketSource for TZSPSocket {
                 Ok(s) => s,
                 Err(err) => return futures::stream::once(async { Err(err) }).boxed(),
             };
-            info!("TZSP listener bound to {}", socket.local_addr().unwrap());
+            info!(addr = %socket.local_addr().unwrap(), "bound the TZSP listener");
             tokio_util::udp::UdpFramed::new(socket, BytesCodec::new())
                 .boxed()
                 .map_err(CaptureError::device)
                 .try_filter_map(async |(bytes, addr)| {
-                    trace!("Got packet from {} of {} bytes", addr, bytes.len());
+                    trace!(from = %addr, bytes = bytes.len(), "received a TZSP frame");
                     Frame::from_bytes(&bytes).map_err(CaptureError::Capture).map(|f| {
                         f.packet_data.map(|data| Packet {
                             source_id: 0,
