@@ -33,12 +33,19 @@ impl OptimizerExporter {
         self.uid = Some(token.uid);
     }
 
-    pub(super) fn handle_login(&mut self, login: PlayerLoginScRsp) {
+    /// What the login says the account is, and what it holds of gacha currency
+    pub(super) fn handle_login(&mut self, login: PlayerLoginScRsp) -> CaptureEvent {
         self.gacha.oneric_shards = login.basic_info.oneric_shard_count;
         self.gacha.stellar_jade = login.basic_info.stellar_jade_count;
         // Nothing was known of the account's balances before its login, so there is no change to name
         tracking::currency(self.uid, "stellar jade", self.gacha.stellar_jade, None);
         tracking::currency(self.uid, "oneeric shard", self.gacha.oneric_shards, None);
+
+        CaptureEvent::AccountInfo(AccountInfo {
+            nickname: login.basic_info.nickname.clone(),
+            level: login.basic_info.level,
+            world_level: login.basic_info.world_level,
+        })
     }
 
     /// Converts the items and stores them, returning what was stored. `baseline` marks the packet

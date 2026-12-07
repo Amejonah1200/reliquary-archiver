@@ -4,13 +4,17 @@
 //! live pull, a sync that gives live pulls their ids), and every change has to land whole: a
 //! crash halfway through a sync must not leave pulls counted twice. A transaction gives that,
 //! where a JSON file would be rewritten in full for every pull.
+//!
+//! The same file also keeps what an account's export says about it: the whole export the capture
+//! made, and what its login said, saved whenever the account changes. A saved account is known even
+//! after a restart, when the live capture no longer holds it.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use jiff::{SignedDuration, Timestamp};
-use reliquary_archiver::export::fribbels;
+use reliquary_archiver::export::fribbels::{self, AccountInfo, Export, GachaFunds};
 use reliquary_archiver::export::gacha::Banner;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -25,7 +29,7 @@ pub fn default_path() -> Option<PathBuf> {
     crate::dirs::data_dir().map(|dir| dir.join("warps.sqlite3"))
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE pulls (
@@ -97,6 +101,31 @@ CREATE TABLE corrections (
 );
 "#;
 
+/// What version 3 adds: each account's export — its whole state as the optimizer's JSON, and what
+/// its login says about who plays it. `accounts` gains columns so what an export says is queryable
+/// without reading the whole JSON back
+const EXPORTS: &str = r#"
+CREATE TABLE exports (
+    uid     INTEGER PRIMARY KEY,
+    -- The whole export, as the optimizer's JSON
+    export  TEXT NOT NULL,
+    -- Unix seconds
+    updated INTEGER NOT NULL
+);
+ALTER TABLE accounts ADD COLUMN nickname      TEXT;
+ALTER TABLE accounts ADD COLUMN level         INTEGER;
+ALTER TABLE accounts ADD COLUMN world_level   INTEGER;
+ALTER TABLE accounts ADD COLUMN trailblazer   TEXT;
+ALTER TABLE accounts ADD COLUMN stellar_jade  INTEGER;
+ALTER TABLE accounts ADD COLUMN oneric_shard  INTEGER;
+ALTER TABLE accounts ADD COLUMN relics        INTEGER;
+ALTER TABLE accounts ADD COLUMN light_cones   INTEGER;
+ALTER TABLE accounts ADD COLUMN characters    INTEGER;
+ALTER TABLE accounts ADD COLUMN materials     INTEGER;
+-- When the account's export was last saved
+ALTER TABLE accounts ADD COLUMN last_export   INTEGER;
+"#;
+
 /// How far apart in time the same live request can be seen twice. A counter that comes again
 /// further apart than this is the counter starting over, not the same request
 const SAME_REQUEST_WITHIN: SignedDuration = SignedDuration::from_hours(24);
@@ -152,6 +181,22 @@ pub struct AccountState {
     pub last_error: Option<String>,
 }
 
+/// What an account's login and its saved export say about it: who plays it, what it holds, and
+/// when its export was last saved. A field is `None` until something has said it
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExportState {
+    pub nickname: Option<String>,
+    pub level: Option<u32>,
+    pub world_level: Option<u32>,
+    pub trailblazer: Option<String>,
+    pub funds: Option<GachaFunds>,
+    pub relics: Option<usize>,
+    pub light_cones: Option<usize>,
+    pub characters: Option<usize>,
+    pub materials: Option<usize>,
+    pub last_export: Option<Timestamp>,
+}
+
 /// What a merge did
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Merged {
@@ -186,11 +231,15 @@ impl Store {
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => {
-                conn.execute_batch(&format!("BEGIN; {SCHEMA} {CORRECTIONS} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {SCHEMA} {CORRECTIONS} {EXPORTS} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             1 => {
-                conn.execute_batch(&format!("BEGIN; {CORRECTIONS} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {CORRECTIONS} {EXPORTS} COMMIT;"))?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            2 => {
+                conn.execute_batch(&format!("BEGIN; {EXPORTS} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
@@ -616,6 +665,97 @@ impl Store {
             params![uid, error.is_none().then_some(at.as_second()), error],
         )?;
         Ok(())
+    }
+
+    /// Keeps what an account's login says: who plays it and how far they've reached. It makes the
+    /// account known even before any warp of it is kept
+    pub fn set_account_info(&self, uid: u32, info: &AccountInfo) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO accounts (uid, nickname, level, world_level) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (uid) DO UPDATE SET nickname = ?2, level = ?3, world_level = ?4",
+            params![uid, info.nickname, info.level, info.world_level],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps the account's whole export, and what it says about the account. The JSON and the
+    /// columns it gives land together, so a partial save never leaves the two disagreeing
+    pub fn save_export(&mut self, uid: u32, export: &Export, at: Timestamp) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        let json = serde_json::to_string(export).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        tx.execute(
+            "INSERT INTO exports (uid, export, updated) VALUES (?1, ?2, ?3)
+             ON CONFLICT (uid) DO UPDATE SET export = ?2, updated = ?3",
+            params![uid, json, at.as_second()],
+        )?;
+        tx.execute(
+            "INSERT INTO accounts (uid, trailblazer, stellar_jade, oneric_shard, relics, light_cones, characters, materials, last_export)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (uid) DO UPDATE SET trailblazer = ?2, stellar_jade = ?3, oneric_shard = ?4,
+                                            relics = ?5, light_cones = ?6, characters = ?7, materials = ?8, last_export = ?9",
+            params![
+                uid,
+                export.metadata.trailblazer,
+                export.gacha.stellar_jade,
+                export.gacha.oneric_shards,
+                export.relics.len() as i64,
+                export.light_cones.len() as i64,
+                export.characters.len() as i64,
+                export.materials.len() as i64,
+                at.as_second(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Notes the account's gacha currency as it now stands, so a balance that moves after the export
+    /// was saved is kept without rewriting it
+    pub fn set_currency(&self, uid: u32, funds: GachaFunds, at: Timestamp) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO accounts (uid, stellar_jade, oneric_shard, last_export) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (uid) DO UPDATE SET stellar_jade = ?2, oneric_shard = ?3, last_export = ?4",
+            params![uid, funds.stellar_jade, funds.oneric_shards, at.as_second()],
+        )?;
+        Ok(())
+    }
+
+    /// The account's saved export, as the optimizer's JSON. None until an export of it has been kept
+    pub fn export_json(&self, uid: u32) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row("SELECT export FROM exports WHERE uid = ?1", [uid], |row| row.get(0))
+            .optional()
+    }
+
+    /// What an account's login and saved export say about it, or nothing when neither has been kept
+    pub fn export_state(&self, uid: u32) -> rusqlite::Result<Option<ExportState>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT nickname, level, world_level, trailblazer, stellar_jade, oneric_shard,
+                        relics, light_cones, characters, materials, last_export FROM accounts WHERE uid = ?1",
+                [uid],
+                |row| {
+                    // Funds are only known once both balances have arrived
+                    let funds = match (row.get::<_, Option<u32>>(4)?, row.get::<_, Option<u32>>(5)?) {
+                        (Some(stellar_jade), Some(oneric_shards)) => Some(GachaFunds { stellar_jade, oneric_shards }),
+                        _ => None,
+                    };
+                    Ok(ExportState {
+                        nickname: row.get(0)?,
+                        level: row.get(1)?,
+                        world_level: row.get(2)?,
+                        trailblazer: row.get(3)?,
+                        funds,
+                        relics: row.get::<_, Option<i64>>(6)?.map(|n| n as usize),
+                        light_cones: row.get::<_, Option<i64>>(7)?.map(|n| n as usize),
+                        characters: row.get::<_, Option<i64>>(8)?.map(|n| n as usize),
+                        materials: row.get::<_, Option<i64>>(9)?.map(|n| n as usize),
+                        last_export: row.get::<_, Option<i64>>(10)?.map(from_second),
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Keeps what banners feature. A banner's list from the game replaces one pieced together
@@ -1114,5 +1254,66 @@ mod tests {
             )
             .unwrap();
         assert_eq!(merged, Merged { added: 0, confirmed: 2 });
+    }
+
+    #[test]
+    fn an_export_is_kept_with_what_it_says_about_the_account() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        // The login alone makes the account known, before any warp of it
+        store
+            .set_account_info(UID, &AccountInfo { nickname: "Trailblazer".into(), level: 60, world_level: 6 })
+            .unwrap();
+        assert_eq!(store.accounts().unwrap(), vec![UID]);
+        let after_login = store.export_state(UID).unwrap().unwrap();
+        assert_eq!((after_login.nickname.as_deref(), after_login.level, after_login.world_level), (Some("Trailblazer"), Some(60), Some(6)));
+        assert_eq!(after_login.funds, None);
+        assert_eq!(after_login.last_export, None);
+
+        let export = Export {
+            source: "reliquary_archiver",
+            build: "test",
+            version: 4,
+            metadata: fribbels::Metadata { uid: Some(UID), trailblazer: Some("Stelle") },
+            gacha: GachaFunds { stellar_jade: 100, oneric_shards: 5 },
+            materials: vec![fribbels::Material { id: 2, name: "Credit".into(), count: 50, expire_time: None }],
+            light_cones: vec![fribbels::LightCone::default(), fribbels::LightCone::default()],
+            relics: vec![fribbels::Relic::default()],
+            characters: vec![fribbels::Character::default()],
+            recon_relics: Vec::new(),
+        };
+        store.save_export(UID, &export, from_second(100)).unwrap();
+
+        let saved = store.export_state(UID).unwrap().unwrap();
+        assert_eq!(saved.trailblazer.as_deref(), Some("Stelle"));
+        assert_eq!(saved.funds, Some(GachaFunds { stellar_jade: 100, oneric_shards: 5 }));
+        assert_eq!(
+            (saved.relics, saved.light_cones, saved.characters, saved.materials),
+            (Some(1), Some(2), Some(1), Some(1))
+        );
+        assert_eq!(saved.last_export, Some(from_second(100)));
+        assert_eq!(store.export_json(UID).unwrap(), Some(serde_json::to_string(&export).unwrap()));
+
+        // Currency that moves after the export was saved updates the account without rewriting it
+        store.set_currency(UID, GachaFunds { stellar_jade: 200, oneric_shards: 30 }, from_second(200)).unwrap();
+        let moved = store.export_state(UID).unwrap().unwrap();
+        assert_eq!(moved.funds, Some(GachaFunds { stellar_jade: 200, oneric_shards: 30 }));
+        assert_eq!(moved.last_export, Some(from_second(200)));
+
+        // An account neither logged in nor exported has nothing kept
+        assert!(store.export_state(UID + 1).unwrap().is_none());
+        assert!(store.export_json(UID + 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_version_2_database_gains_the_export_tables() {
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(&format!("{SCHEMA} {CORRECTIONS}")).unwrap();
+        old.pragma_update(None, "user_version", 2).unwrap();
+        let store = Store::setup(old).unwrap();
+        store
+            .set_account_info(UID, &AccountInfo { nickname: "a".into(), level: 3, world_level: 4 })
+            .unwrap();
+        assert_eq!(store.export_state(UID).unwrap().unwrap().nickname.as_deref(), Some("a"));
     }
 }

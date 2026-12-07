@@ -23,7 +23,16 @@ pub struct Metadata {
     pub trailblazer: Option<&'static str>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
+/// Who plays an account and how far they've reached, as its login packet says. Kept off the wire,
+/// it goes to the database so an account is known even after a restart
+#[derive(Debug, Clone)]
+pub struct AccountInfo {
+    pub nickname: String,
+    pub level: u32,
+    pub world_level: u32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GachaFunds {
     pub stellar_jade: u32,
     pub oneric_shards: u32,

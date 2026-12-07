@@ -452,6 +452,25 @@ impl Worker {
                         warn!(%e, uid, "couldn't keep the banners");
                     }
                 }
+                // The export is kept as it arrives, and what a later change says updates what the
+                // account stands as, so a saved account is known even after a restart
+                CaptureEvent::Initialized(export) => {
+                    if let Err(e) = self.store.lock().await.save_export(uid, &export, Timestamp::now()) {
+                        warn!(%e, uid, "couldn't keep the account's export");
+                    }
+                    self.report_accounts().await;
+                }
+                CaptureEvent::AccountInfo(info) => {
+                    if let Err(e) = self.store.lock().await.set_account_info(uid, &info) {
+                        warn!(%e, uid, "couldn't keep what the account's login says");
+                    }
+                    self.report_accounts().await;
+                }
+                CaptureEvent::FundsChanged(funds) => {
+                    if let Err(e) = self.store.lock().await.set_currency(uid, funds, Timestamp::now()) {
+                        warn!(%e, uid, "couldn't keep the account's currency");
+                    }
+                }
                 _ => {}
             },
             Command::Sync(uid) => self.sync(uid, SyncKind::Asked).await,

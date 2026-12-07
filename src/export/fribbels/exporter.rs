@@ -161,9 +161,7 @@ impl OptimizerExporter {
             }
             command_id::PlayerLoginScRsp => {
                 debug!("detected login info packet");
-                if let Some(cmd) = parse(&command, "login info data") {
-                    self.handle_login(cmd);
-                }
+                events.extend(parse(&command, "login info data").map(|cmd| self.handle_login(cmd)));
             }
             command_id::GetBagScRsp => {
                 debug!("detected inventory packet");
