@@ -1,5 +1,6 @@
 use std::ops::Not;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 
@@ -30,6 +31,26 @@ pub struct AccountInfo {
     pub nickname: String,
     pub level: u32,
     pub world_level: u32,
+}
+
+/// What an account's login and its saved export say about it: who plays it, what it holds, and when
+/// its export was last saved. Kept off the wire. The warp database stores it, and `/metrics` counts
+/// it when a run starts, so an account stands where it last stood rather than at nothing. A field is
+/// `None` until something has said it
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExportState {
+    pub nickname: Option<String>,
+    pub level: Option<u32>,
+    pub world_level: Option<u32>,
+    pub trailblazer: Option<String>,
+    pub funds: Option<GachaFunds>,
+    /// Credits, which ride in the bag of materials but are the account's money
+    pub credit: Option<u32>,
+    pub relics: Option<usize>,
+    pub light_cones: Option<usize>,
+    pub characters: Option<usize>,
+    pub materials: Option<usize>,
+    pub last_export: Option<Timestamp>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -121,6 +142,14 @@ pub struct Material {
     pub count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expire_time: Option<u64>,
+}
+
+impl Material {
+    /// Whether the stack is the account's money. It rides in the bag of materials but is accounted
+    /// for as currency, as `Credit`
+    pub fn is_credit(&self) -> bool {
+        self.name == "Credit"
+    }
 }
 
 #[serde_as]

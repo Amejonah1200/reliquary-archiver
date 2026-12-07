@@ -8,6 +8,12 @@
 //! [`install`] sets up where the numbers go, [`render`] gives them in the format Prometheus scrapes,
 //! and the WebSocket server answers `/metrics` with it. The whole module is the `metrics` feature, so
 //! a build without it has no counting and no `/metrics` route.
+//!
+//! A run that opens the warp database counts what the last run kept of each account's export first
+//! ([`preloaded`]), so the exposition says where an account last stood rather than nothing until it
+//! logs in again.
+
+use crate::export::fribbels::ExportState;
 
 /// What every counter and gauge is called, all prefixed so they don't collide with the metrics of
 /// whatever else reports into the same registry.
@@ -176,6 +182,33 @@ pub fn holdings(uid: Option<u32>, what: &'static str, num: usize) {
     metrics::gauge!(names::HOLDINGS, "uid" => account(uid), "kind" => what).set(num as f64);
 }
 
+/// What the last run left of an account, counted before this run captures anything, so the exposition
+/// starts where the account last stood rather than showing nothing until its login arrives. Nothing
+/// this run moved these balances, so they are recorded as balances first seen
+pub fn preloaded(uid: u32, state: &ExportState) {
+    if let Some(funds) = state.funds {
+        currency(Some(uid), "stellar jade", funds.stellar_jade, None);
+        currency(Some(uid), "oneeric shard", funds.oneric_shards, None);
+    }
+    // Credits ride in the bag of materials but are the account's money, so they count as currency,
+    // as the capture counts them
+    if let Some(credit) = state.credit {
+        currency(Some(uid), "Credit", credit, None);
+    }
+    if let Some(num) = state.relics {
+        holdings(Some(uid), "relics", num);
+    }
+    if let Some(num) = state.light_cones {
+        holdings(Some(uid), "light cones", num);
+    }
+    if let Some(num) = state.materials {
+        holdings(Some(uid), "materials", num);
+    }
+    if let Some(num) = state.characters {
+        holdings(Some(uid), "characters", num);
+    }
+}
+
 /// One item of `kind` the account gained, changed or lost through `action`
 pub fn item_changed(uid: Option<u32>, kind: &'static str, action: &'static str) {
     metrics::counter!(names::ITEM_CHANGES_TOTAL, "uid" => account(uid), "kind" => kind, "action" => action).increment(1);
@@ -224,6 +257,7 @@ fn account(uid: Option<u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::fribbels::GachaFunds;
 
     /// Counts into a registry of its own and returns what it would expose
     fn counted(what: impl FnOnce()) -> String {
@@ -263,6 +297,36 @@ mod tests {
         });
         assert!(report.contains("reliquary_holdings{kind=\"relics\",uid=\"602857786\"} 7"));
         assert!(report.contains("reliquary_item_changes_total{action=\"deleted\",kind=\"light_cone\",uid=\"602857786\"} 1"));
+    }
+
+    #[test]
+    fn what_the_last_run_kept_is_counted_before_anything_is_captured() {
+        let saved = ExportState {
+            funds: Some(GachaFunds { stellar_jade: 1_200, oneric_shards: 30 }),
+            credit: Some(30_000),
+            relics: Some(7),
+            light_cones: Some(2),
+            characters: Some(1),
+            materials: Some(4),
+            ..Default::default()
+        };
+
+        let report = counted(|| preloaded(602857786, &saved));
+        assert!(report.contains("reliquary_currency_balance{currency=\"stellar jade\",uid=\"602857786\"} 1200"));
+        assert!(report.contains("reliquary_currency_balance{currency=\"oneeric shard\",uid=\"602857786\"} 30"));
+        // Credits are the account's money even though the export keeps them among its materials
+        assert!(report.contains("reliquary_currency_balance{currency=\"Credit\",uid=\"602857786\"} 30000"));
+        assert!(report.contains("reliquary_holdings{kind=\"relics\",uid=\"602857786\"} 7"));
+        assert!(report.contains("reliquary_holdings{kind=\"light cones\",uid=\"602857786\"} 2"));
+        assert!(report.contains("reliquary_holdings{kind=\"materials\",uid=\"602857786\"} 4"));
+        assert!(report.contains("reliquary_holdings{kind=\"characters\",uid=\"602857786\"} 1"));
+        // Nothing this run moved these balances, so no move is counted
+        assert!(!report.contains("reliquary_currency_moves_total"));
+
+        // What was never said isn't counted as nothing held
+        let partial = counted(|| preloaded(602857786, &ExportState { relics: Some(3), ..Default::default() }));
+        assert!(partial.contains("reliquary_holdings{kind=\"relics\",uid=\"602857786\"} 3"));
+        assert!(!partial.contains("reliquary_currency_balance"));
     }
 
     #[test]

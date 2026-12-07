@@ -84,7 +84,7 @@ impl OptimizerExporter {
             // Credits are the account's money, so they are accounted for as currency even in the bag,
             // where the count is where the balance stands rather than what a packet moved
             let previous = self.materials.get(&material.id).map(|previous| previous.count);
-            if material.name == "Credit" {
+            if material.is_credit() {
                 tracking::currency(self.uid, "Credit", material.count, previous.map(|before| material.count as i64 - before as i64));
             } else if !baseline {
                 tracking::material(self.uid, material, previous.map(|before| material.count as i64 - before as i64));

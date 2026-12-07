@@ -7,14 +7,15 @@
 //!
 //! The same file also keeps what an account's export says about it: the whole export the capture
 //! made, and what its login said, saved whenever the account changes. A saved account is known even
-//! after a restart, when the live capture no longer holds it.
+//! after a restart, when the live capture no longer holds it — `/metrics` counts it before the
+//! account logs in again.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use jiff::{SignedDuration, Timestamp};
-use reliquary_archiver::export::fribbels::{self, AccountInfo, Export, GachaFunds};
+use reliquary_archiver::export::fribbels::{self, AccountInfo, Export, ExportState, GachaFunds};
 use reliquary_archiver::export::gacha::Banner;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -118,6 +119,8 @@ ALTER TABLE accounts ADD COLUMN world_level   INTEGER;
 ALTER TABLE accounts ADD COLUMN trailblazer   TEXT;
 ALTER TABLE accounts ADD COLUMN stellar_jade  INTEGER;
 ALTER TABLE accounts ADD COLUMN oneric_shard  INTEGER;
+-- Credits, which the export keeps among the materials but which are the account's money
+ALTER TABLE accounts ADD COLUMN credit        INTEGER;
 ALTER TABLE accounts ADD COLUMN relics        INTEGER;
 ALTER TABLE accounts ADD COLUMN light_cones   INTEGER;
 ALTER TABLE accounts ADD COLUMN characters    INTEGER;
@@ -179,22 +182,6 @@ pub struct AccountState {
     pub request_counter: Option<u32>,
     pub last_sync: Option<Timestamp>,
     pub last_error: Option<String>,
-}
-
-/// What an account's login and its saved export say about it: who plays it, what it holds, and
-/// when its export was last saved. A field is `None` until something has said it
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ExportState {
-    pub nickname: Option<String>,
-    pub level: Option<u32>,
-    pub world_level: Option<u32>,
-    pub trailblazer: Option<String>,
-    pub funds: Option<GachaFunds>,
-    pub relics: Option<usize>,
-    pub light_cones: Option<usize>,
-    pub characters: Option<usize>,
-    pub materials: Option<usize>,
-    pub last_export: Option<Timestamp>,
 }
 
 /// What a merge did
@@ -689,15 +676,17 @@ impl Store {
             params![uid, json, at.as_second()],
         )?;
         tx.execute(
-            "INSERT INTO accounts (uid, trailblazer, stellar_jade, oneric_shard, relics, light_cones, characters, materials, last_export)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO accounts (uid, trailblazer, stellar_jade, oneric_shard, credit, relics, light_cones, characters, materials, last_export)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT (uid) DO UPDATE SET trailblazer = ?2, stellar_jade = ?3, oneric_shard = ?4,
-                                            relics = ?5, light_cones = ?6, characters = ?7, materials = ?8, last_export = ?9",
+                                            credit = ?5, relics = ?6, light_cones = ?7, characters = ?8,
+                                            materials = ?9, last_export = ?10",
             params![
                 uid,
                 export.metadata.trailblazer,
                 export.gacha.stellar_jade,
                 export.gacha.oneric_shards,
+                export.materials.iter().find(|material| material.is_credit()).map(|material| material.count),
                 export.relics.len() as i64,
                 export.light_cones.len() as i64,
                 export.characters.len() as i64,
@@ -727,33 +716,27 @@ impl Store {
             .optional()
     }
 
+    /// Every account whose login or saved export has been kept, newest export first. What a previous
+    /// run left of an account is read back when this one starts, so `/metrics` says where it last
+    /// stood before its login arrives
+    pub fn export_states(&self) -> rusqlite::Result<Vec<(u32, ExportState)>> {
+        let mut rows = self.conn.prepare(
+            "SELECT uid, nickname, level, world_level, trailblazer, stellar_jade, oneric_shard, credit,
+                    relics, light_cones, characters, materials, last_export
+             FROM accounts WHERE nickname IS NOT NULL OR last_export IS NOT NULL ORDER BY last_export DESC",
+        )?;
+        Ok(rows.query_map([], |row| Ok((row.get::<_, u32>(0)?, export_state_from(row, 1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// What an account's login and saved export say about it, or nothing when neither has been kept
     pub fn export_state(&self, uid: u32) -> rusqlite::Result<Option<ExportState>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT nickname, level, world_level, trailblazer, stellar_jade, oneric_shard,
+                "SELECT nickname, level, world_level, trailblazer, stellar_jade, oneric_shard, credit,
                         relics, light_cones, characters, materials, last_export FROM accounts WHERE uid = ?1",
                 [uid],
-                |row| {
-                    // Funds are only known once both balances have arrived
-                    let funds = match (row.get::<_, Option<u32>>(4)?, row.get::<_, Option<u32>>(5)?) {
-                        (Some(stellar_jade), Some(oneric_shards)) => Some(GachaFunds { stellar_jade, oneric_shards }),
-                        _ => None,
-                    };
-                    Ok(ExportState {
-                        nickname: row.get(0)?,
-                        level: row.get(1)?,
-                        world_level: row.get(2)?,
-                        trailblazer: row.get(3)?,
-                        funds,
-                        relics: row.get::<_, Option<i64>>(6)?.map(|n| n as usize),
-                        light_cones: row.get::<_, Option<i64>>(7)?.map(|n| n as usize),
-                        characters: row.get::<_, Option<i64>>(8)?.map(|n| n as usize),
-                        materials: row.get::<_, Option<i64>>(9)?.map(|n| n as usize),
-                        last_export: row.get::<_, Option<i64>>(10)?.map(from_second),
-                    })
-                },
+                |row| export_state_from(row, 0),
             )
             .optional()?)
     }
@@ -878,6 +861,28 @@ fn known_pool(row: &Row, column: usize) -> rusqlite::Result<Option<Pool>> {
         tracing::warn!(gacha_type, "left out a pull from a warp type this version doesn't know");
     }
     Ok(pool)
+}
+
+/// What an `accounts` row says about its export, `first` being the column the first of its export
+/// columns sits at
+fn export_state_from(row: &Row, first: usize) -> rusqlite::Result<ExportState> {
+    Ok(ExportState {
+        nickname: row.get(first)?,
+        level: row.get(first + 1)?,
+        world_level: row.get(first + 2)?,
+        trailblazer: row.get(first + 3)?,
+        // Funds are only known once both balances have arrived
+        funds: match (row.get::<_, Option<u32>>(first + 4)?, row.get::<_, Option<u32>>(first + 5)?) {
+            (Some(stellar_jade), Some(oneric_shards)) => Some(GachaFunds { stellar_jade, oneric_shards }),
+            _ => None,
+        },
+        credit: row.get(first + 6)?,
+        relics: row.get::<_, Option<i64>>(first + 7)?.map(|num| num as usize),
+        light_cones: row.get::<_, Option<i64>>(first + 8)?.map(|num| num as usize),
+        characters: row.get::<_, Option<i64>>(first + 9)?.map(|num| num as usize),
+        materials: row.get::<_, Option<i64>>(first + 10)?.map(|num| num as usize),
+        last_export: row.get::<_, Option<i64>>(first + 11)?.map(from_second),
+    })
 }
 
 /// Gives live pulls that `fresh` history pulls turn out to be their ids, and takes those pulls
@@ -1292,7 +1297,19 @@ mod tests {
             (Some(1), Some(2), Some(1), Some(1))
         );
         assert_eq!(saved.last_export, Some(from_second(100)));
+        // Credits are kept as currency even though the export puts them among its materials
+        assert_eq!(saved.credit, Some(50));
         assert_eq!(store.export_json(UID).unwrap(), Some(serde_json::to_string(&export).unwrap()));
+
+        // Every account something was kept of comes back, newest export first, the login-known ones
+        // last since nothing of theirs was exported
+        store.save_export(UID + 1, &export, from_second(300)).unwrap();
+        store
+            .set_account_info(UID + 2, &AccountInfo { nickname: "Another".into(), level: 10, world_level: 2 })
+            .unwrap();
+        let kept: Vec<u32> = store.export_states().unwrap().into_iter().map(|(uid, _)| uid).collect();
+        assert_eq!(kept, vec![UID + 1, UID, UID + 2]);
+        assert_eq!(store.export_states().unwrap()[2].1.funds, None);
 
         // Currency that moves after the export was saved updates the account without rewriting it
         store.set_currency(UID, GachaFunds { stellar_jade: 200, oneric_shards: 30 }, from_second(200)).unwrap();
@@ -1301,8 +1318,8 @@ mod tests {
         assert_eq!(moved.last_export, Some(from_second(200)));
 
         // An account neither logged in nor exported has nothing kept
-        assert!(store.export_state(UID + 1).unwrap().is_none());
-        assert!(store.export_json(UID + 1).unwrap().is_none());
+        assert!(store.export_state(UID + 3).unwrap().is_none());
+        assert!(store.export_json(UID + 3).unwrap().is_none());
     }
 
     #[test]

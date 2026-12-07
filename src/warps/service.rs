@@ -19,6 +19,8 @@ use jiff::{SignedDuration, Timestamp};
 use reliquary_archiver::export::database::get_database;
 use reliquary_archiver::export::fribbels::CaptureEvent;
 use reliquary_archiver::export::tracking;
+#[cfg(feature = "metrics")]
+use reliquary_archiver::metrics;
 use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::Instant;
@@ -314,6 +316,11 @@ impl WarpService {
         let (store, worker) = match opened {
             Ok(store) => {
                 info!(path = %path.display(), "keeping warps");
+                // What the last run kept of each account is counted before anything is captured, so
+                // `/metrics` starts where the accounts last stood rather than showing nothing until
+                // they log in. Only `/metrics` reads what was kept back, so a build without counting
+                // reads nothing
+                counted!(preload_exports(&store).await);
                 (store.clone(), Worker::new(store, report))
             }
             Err(e) => {
@@ -344,6 +351,24 @@ impl WarpService {
         if self.tx.send(Message::Stop(done)).is_ok() {
             finished.await.ok();
         }
+    }
+}
+
+/// Counts what the database kept of each account before anything is captured, so `/metrics` starts
+/// where the accounts last stood rather than showing nothing until they log in. The live capture
+/// replaces these as it learns what an account is now
+#[cfg(feature = "metrics")]
+async fn preload_exports(store: &Arc<Mutex<Store>>) {
+    match store.lock().await.export_states() {
+        Ok(states) if !states.is_empty() => {
+            for (uid, state) in &states {
+                metrics::preloaded(*uid, state);
+            }
+            info!(num = states.len(), "counted what the last run kept of the accounts");
+        }
+        // Nothing was kept of any account, so there is nothing to start from
+        Ok(_) => {}
+        Err(e) => warn!(%e, "couldn't read back what the last run kept of the accounts"),
     }
 }
 
