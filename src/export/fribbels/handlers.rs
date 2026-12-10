@@ -84,6 +84,15 @@ impl OptimizerExporter {
         // Every stack in the packet is counted at the number the account holds of it, baseline packet
         // included: `/metrics` gives the whole inventory, relic remains and all
         tracking::material_inventory(self.uid, &materials);
+        debug!(
+            uid = self.uid,
+            baseline,
+            relics = relics.len(),
+            light_cones = light_cones.len(),
+            materials = materials.len(),
+            credit = materials.iter().filter(|material| material.is_credit()).count(),
+            "ingest_items converted the packet into exporter state"
+        );
         for material in &materials {
             // Credits are the account's money, so they are accounted for as currency even in the bag,
             // where the count is where the balance stands rather than what a packet moved
@@ -191,6 +200,17 @@ impl OptimizerExporter {
 
         let (relics, light_cones, materials) = self.ingest_items(&sync.relic_list, &sync.equipment_list, &sync.material_list, false);
 
+        debug!(
+            uid = self.uid,
+            incoming_relics = sync.relic_list.len(),
+            incoming_equipment = sync.equipment_list.len(),
+            incoming_materials = sync.material_list.len(),
+            deleted_relics = sync.del_relic_list.len(),
+            deleted_equipment = sync.del_equipment_list.len(),
+            has_basic_info = sync.basic_info.is_some(),
+            "handle_player_sync routed a PlayerSyncScNotify to ingest_items"
+        );
+
         if !relics.is_empty() {
             info!(num = relics.len(), "found updated relics");
             events.push(CaptureEvent::RelicsChanged(relics));
@@ -210,6 +230,14 @@ impl OptimizerExporter {
             let before = self.gacha;
             self.gacha.oneric_shards = basic_info.oneric_shard_count;
             self.gacha.stellar_jade = basic_info.stellar_jade_count;
+            debug!(
+                uid = self.uid,
+                stellar_jade = self.gacha.stellar_jade,
+                stellar_jade_delta = self.gacha.stellar_jade as i64 - before.stellar_jade as i64,
+                oneric_shards = self.gacha.oneric_shards,
+                oneric_shards_delta = self.gacha.oneric_shards as i64 - before.oneric_shards as i64,
+                "PlayerSyncScNotify carried the account's gacha currency"
+            );
             tracking::currency(self.uid, "stellar jade", self.gacha.stellar_jade, Some(self.gacha.stellar_jade as i64 - before.stellar_jade as i64));
             tracking::currency(self.uid, "oneeric shard", self.gacha.oneric_shards, Some(self.gacha.oneric_shards as i64 - before.oneric_shards as i64));
 

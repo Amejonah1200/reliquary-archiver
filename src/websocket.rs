@@ -211,6 +211,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
 /// the `metrics` feature is built in, since without it nothing is counted to serve.
 #[cfg(feature = "metrics")]
 async fn metrics_handler() -> Response<String> {
+    debug!("/metrics was scraped");
     Response::builder()
         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
         .body(metrics::render())

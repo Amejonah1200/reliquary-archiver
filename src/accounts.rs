@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use reliquary::network::command::GameCommand;
 use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerExporter};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// What the capture learned about an account
 #[derive(Debug, Clone)]
@@ -45,6 +45,13 @@ impl MultiAccountManager {
         let was_initialized = exporter.is_initialized();
         let events = exporter.read_command(command);
         let uid = exporter.uid();
+        debug!(
+            conv_id,
+            uid = uid,
+            events = events.len(),
+            initialized = exporter.is_initialized(),
+            "the conversation's exporter handled the command"
+        );
 
         let Some(uid) = uid else {
             if events.iter().any(|event| matches!(event, CaptureEvent::Pulled(_))) {

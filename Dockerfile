@@ -69,5 +69,5 @@ USER appuser
 COPY --from=builder /bin/reliquary-archiver /bin/
 
 # Start the application.
-ENTRYPOINT [""]
-CMD ["/bin/reliquary-archiver", "-s", "--tzsp-address", "0.0.0.0", "--no-export", "--log-tracking", "full"]
+ENTRYPOINT ["/bin/reliquary-archiver"]
+CMD ["-s", "--tzsp-address", "0.0.0.0", "--no-export"]

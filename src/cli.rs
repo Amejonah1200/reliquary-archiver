@@ -145,6 +145,15 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         Some(Duration::from_secs(args.timeout))
     };
 
+    debug!(
+        tap = source.is_tap(),
+        streaming,
+        warps = warps.is_some(),
+        export = !args.no_export,
+        tracking = ?reliquary_archiver::export::tracking::Tracking::current(),
+        "the capture loop is set up"
+    );
+
     if source.is_tap() {
         info!("instructions: go to main menu screen and go to the \"Click to Start\" screen");
     }
@@ -181,12 +190,18 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
             },
         };
 
+        debug!(bytes = packet.data.len(), source = packet.source_id, "the capture loop got a packet");
+
         for event in session.handle_packet(packet).await {
             match event {
                 SessionEvent::Capture(captured) => {
+                    debug!(uid = captured.uid, live = captured.live, event = ?captured.event, "what the capture learned, handing it on");
+
                     #[cfg(feature = "warps")]
                     if let Some(warps) = &warps {
+                        debug!(uid = captured.uid, "waiting for the warp service's write lock");
                         warps.write().await.send(WarpCommand::Capture(captured.clone()));
+                        debug!(uid = captured.uid, "the warp service took the capture event");
                     }
 
                     #[cfg(feature = "stream")]
@@ -195,6 +210,7 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
                             selected.send(Some(captured.uid)).ok();
                             info!(uid = captured.uid, "selected the account for WebSocket streaming");
                         }
+                        debug!(uid = captured.uid, subscribers = captures.receiver_count(), "broadcast the capture event to WebSocket clients");
                         captures.send(captured).ok();
                     }
 
@@ -226,10 +242,14 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
     // What the capture saw last, a pull or an authkey and the sync it starts, is kept before exiting
     #[cfg(feature = "warps")]
     if let Some(warps) = &warps {
+        debug!("waiting for the warp service to finish the commands it was sent");
         warps.write().await.finish().await;
+        debug!("the warp service finished");
     }
 
-    session.export().await
+    let export = session.export().await;
+    debug!(exported = export.is_some(), "asked the session for the latest account's export");
+    export
 }
 
 /// Headless, what the warp service has to say goes to the log. Its notices keep their title as the

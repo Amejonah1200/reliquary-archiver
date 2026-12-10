@@ -5,7 +5,7 @@ use nom::combinator::{eof, fail};
 use nom::{Finish, IResult, Parser, bits, bytes, number};
 use tokio::net::UdpSocket;
 use tokio_util::codec::BytesCodec;
-use tracing::{info, trace};
+use tracing::{debug, info, trace};
 
 use crate::capture::{BoxError, CaptureError, Packet, PacketSource, PacketStream};
 
@@ -36,12 +36,23 @@ impl PacketSource for TZSPSocket {
                 .map_err(CaptureError::device)
                 .try_filter_map(async |(bytes, addr)| {
                     trace!(from = %addr, bytes = bytes.len(), "received a TZSP frame");
-                    Frame::from_bytes(&bytes).map_err(CaptureError::Capture).map(|f| {
-                        f.packet_data.map(|data| Packet {
-                            source_id: 0,
-                            data: data.into(),
-                        })
-                    })
+                    let frame = match Frame::from_bytes(&bytes) {
+                        Ok(frame) => frame,
+                        Err(e) => return Err(CaptureError::Capture(e)),
+                    };
+                    match frame.packet_data {
+                        Some(data) => {
+                            debug!(from = %addr, bytes = data.len(), "the TZSP frame carried packet data");
+                            Ok(Some(Packet {
+                                source_id: 0,
+                                data: data.into(),
+                            }))
+                        }
+                        None => {
+                            debug!(from = %addr, "the TZSP frame carried no packet data");
+                            Ok(None)
+                        }
+                    }
                 })
                 .boxed()
         })

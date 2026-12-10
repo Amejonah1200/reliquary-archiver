@@ -25,7 +25,7 @@ use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::compat::TokioAsyncReadCompatExt;
-use tracing::{error, info, warn, Level};
+use tracing::{debug, error, info, warn, Level};
 
 use super::api::{self, ApiError, Client, HistoryKey};
 pub use super::notice::Notice;
@@ -361,7 +361,18 @@ impl WarpService {
 async fn preload_exports(store: &Arc<Mutex<Store>>) {
     match store.lock().await.export_states() {
         Ok(states) if !states.is_empty() => {
+            debug!(accounts = states.len(), "counting what the last run kept of each account");
             for (uid, state) in &states {
+                debug!(
+                    uid,
+                    funds = ?state.funds,
+                    credit = state.credit,
+                    relics = state.relics,
+                    light_cones = state.light_cones,
+                    materials = state.materials,
+                    characters = state.characters,
+                    "the exposition starts from what this account last stood at"
+                );
                 metrics::preloaded(*uid, state);
             }
             info!(num = states.len(), "counted what the last run kept of the accounts");
@@ -423,6 +434,7 @@ impl Worker {
             };
             match message {
                 Some(Message::Command(job, command)) => {
+                    debug!(job, "the warp service is handling a command");
                     self.job = job;
                     self.handle(command).await;
                     self.job = 0;
@@ -449,30 +461,35 @@ impl Worker {
     async fn handle_command(&mut self, command: Command) {
         match command {
             Command::Capture(Captured { uid, event, .. }) => match event {
-                CaptureEvent::Pulled(request) => match {
-                    let mut write_guard = self.store.lock().await;
-                    let res = write_guard.record_live(uid, &request);
-                    // Where the account's history stands after it, for the accounting line
-                    let total = write_guard.pull_count(uid).unwrap_or(0);
-                    drop(write_guard);
-                    (res, total)
-                } {
-                    (Ok(true), total) => {
-                        tracking::pull_recorded(uid, request.gacha_id, request.items.len(), total);
-                        info!(uid, gacha_id = request.gacha_id, pulls = request.items.len(), "kept a warp");
-                        self.schedule(uid).await;
-                        self.report_accounts().await;
-                        self.show(uid).await;
+                CaptureEvent::Pulled(request) => {
+                    debug!(uid, gacha_id = request.gacha_id, items = request.items.len(), "the warp service was told of a pull");
+                    let (res, total) = {
+                        let mut write_guard = self.store.lock().await;
+                        let res = write_guard.record_live(uid, &request);
+                        // Where the account's history stands after it, for the accounting line
+                        let total = write_guard.pull_count(uid).unwrap_or(0);
+                        drop(write_guard);
+                        (res, total)
+                    };
+                    match (res, total) {
+                        (Ok(true), total) => {
+                            tracking::pull_recorded(uid, request.gacha_id, request.items.len(), total);
+                            info!(uid, gacha_id = request.gacha_id, pulls = request.items.len(), "kept a warp");
+                            self.schedule(uid).await;
+                            self.report_accounts().await;
+                            self.show(uid).await;
+                        }
+                        (Ok(false), _) => {}
+                        (Err(e), _) => error!(%e, uid, "couldn't keep a warp"),
                     }
-                    (Ok(false), _) => {}
-                    (Err(e), _) => error!(%e, uid, "couldn't keep a warp"),
-                },
+                }
                 CaptureEvent::WarpAuthkey(authkey) => {
                     info!(uid, "the game handed out a warp history authkey");
                     let key = HistoryKey::for_account(uid, authkey.0);
                     self.use_key(uid, &key, KeyOrigin::Capture).await;
                 }
                 CaptureEvent::Banners(banners) => {
+                    debug!(uid, num = banners.len(), "the warp service was told which banners are running");
                     if let Err(e) = self.store.lock().await.save_banners(&banners) {
                         warn!(%e, uid, "couldn't keep the banners");
                     }
@@ -480,20 +497,29 @@ impl Worker {
                 // The export is kept as it arrives, and what a later change says updates what the
                 // account stands as, so a saved account is known even after a restart
                 CaptureEvent::Initialized(export) => {
+                    debug!(uid, materials = export.materials.len(), "the warp service was told the account's export is complete");
                     if let Err(e) = self.store.lock().await.save_export(uid, &export, Timestamp::now()) {
                         warn!(%e, uid, "couldn't keep the account's export");
                     }
                     self.report_accounts().await;
                 }
                 CaptureEvent::AccountInfo(info) => {
+                    debug!(uid, nickname = %info.nickname, level = info.level, "the warp service was told what the login says");
                     if let Err(e) = self.store.lock().await.set_account_info(uid, &info) {
                         warn!(%e, uid, "couldn't keep what the account's login says");
                     }
                     self.report_accounts().await;
                 }
                 CaptureEvent::FundsChanged(funds) => {
-                    if let Err(e) = self.store.lock().await.set_currency(uid, funds, Timestamp::now()) {
-                        warn!(%e, uid, "couldn't keep the account's currency");
+                    debug!(
+                        uid,
+                        stellar_jade = funds.stellar_jade,
+                        oneric_shards = funds.oneric_shards,
+                        "keeping the account's currency in the warp database"
+                    );
+                    match self.store.lock().await.set_currency(uid, funds, Timestamp::now()) {
+                        Ok(()) => debug!(uid, "kept the account's currency"),
+                        Err(e) => warn!(%e, uid, "couldn't keep the account's currency"),
                     }
                 }
                 _ => {}

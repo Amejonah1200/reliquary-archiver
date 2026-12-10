@@ -15,6 +15,7 @@
 //! logs in again.
 
 use crate::export::fribbels::{ExportState, Material};
+use tracing::debug;
 
 /// What every counter and gauge is called, all prefixed so they don't collide with the metrics of
 /// whatever else reports into the same registry.
@@ -57,16 +58,27 @@ const UNKNOWN_RARITY: &str = "unknown";
 /// Sets up where the counts go, before anything is captured. Calling it again keeps the first setup.
 pub fn install() {
     if metrics_prometheus::try_install().is_ok() {
+        debug!("installed the Prometheus recorder into the default registry and described the metrics");
         describe();
+    } else {
+        debug!("a metrics recorder was already installed, keeping the first setup");
     }
 }
 
 /// Everything counted so far, in the text format Prometheus scrapes.
 pub fn render() -> String {
     // An encoder failing would mean nothing was gathered, so an empty answer is the honest one
-    prometheus::TextEncoder::new()
-        .encode_to_string(&prometheus::default_registry().gather())
-        .unwrap_or_default()
+    let families = prometheus::default_registry().gather();
+    debug!(families = families.len(), "gathering /metrics from the default Prometheus registry");
+    let text = prometheus::TextEncoder::new().encode_to_string(&families).unwrap_or_default();
+    debug!(
+        bytes = text.len(),
+        currency = text.contains(names::CURRENCY_BALANCE),
+        moves = text.contains(names::CURRENCY_MOVES_TOTAL),
+        materials = text.contains(names::MATERIAL_COUNT),
+        "rendered /metrics"
+    );
+    text
 }
 
 /// What each metric means, so the exposition says more than the name. Descriptions reach the
@@ -173,6 +185,7 @@ pub fn pulled_item(uid: Option<u32>, gacha_id: u32, item_id: u32, rarity: Option
 /// The account's balance of `currency` is now `num`. `delta` is what moved it, counted as gained or
 /// spent; a balance first seen has nothing that moved it, so only the balance is recorded.
 pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Option<i64>) {
+    debug!(uid = account(uid), currency, num, delta, "counting a currency balance");
     metrics::gauge!(names::CURRENCY_BALANCE, "uid" => account(uid), "currency" => currency).set(num as f64);
     if let Some(delta) = delta {
         let direction = if delta < 0 { "spent" } else { "gained" };
@@ -191,6 +204,11 @@ pub fn holdings(uid: Option<u32>, what: &'static str, num: usize) {
 /// individual thing with its own affixes and level, so they are counted by kind, and Credits are the
 /// account's money even though the game sends them in the bag, which is why they are a balance instead
 pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
+    debug!(
+        uid = account(uid),
+        stacks = materials.iter().filter(|material| !material.is_credit()).count(),
+        "counting the account's material bag"
+    );
     for material in materials.iter().filter(|material| !material.is_credit()) {
         metrics::gauge!(
             names::MATERIAL_COUNT,

@@ -16,7 +16,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::export::fribbels::{Character, LightCone, Material, Relic};
 #[cfg(feature = "metrics")]
@@ -112,6 +112,14 @@ pub fn pulled_item(uid: Option<u32>, gacha_id: u32, item_id: u32, name: &str, ra
 /// The account's balance of `currency` is now `num`, moved by `delta`. Without a balance known
 /// before there is nothing to move from, so the line says it is the first one seen
 pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Option<i64>) {
+    debug!(
+        uid = uid,
+        currency,
+        num,
+        delta,
+        logged = Tracking::current().tracks_gacha(),
+        "currency change reached tracking (counted for /metrics, logged only when --log-tracking)"
+    );
     counted!(metrics::currency(uid, currency, num, delta));
     if !Tracking::current().tracks_gacha() {
         return;
@@ -137,6 +145,11 @@ pub fn holdings(uid: Option<u32>, what: &'static str, num: usize) {
 /// later moved; the lines stay per-kind, since naming every stack a login brings is not accounting for
 /// a change. Credits are left out: they are the account's money, counted as currency
 pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
+    debug!(
+        uid = uid,
+        stacks = materials.len(),
+        "material inventory reached tracking (counted for /metrics, per-stack lines are not accounting lines)"
+    );
     counted!(metrics::material_inventory(uid, materials));
 }
 
@@ -346,6 +359,7 @@ mod tests {
         let lines = logged_through(Tracking::Full);
         assert!(lines.contains("light cone changed"));
         assert!(lines.contains("Some Found Memories"));
-        assert!(lines.contains("action=deleted"));
+        // `&str` fields are rendered quoted, unlike the ones logged with `%`
+        assert!(lines.contains(r#"action="deleted""#));
     }
 }

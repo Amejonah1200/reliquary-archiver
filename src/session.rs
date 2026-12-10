@@ -15,7 +15,7 @@ use reliquary::network::{ConnectionPacket, ConnectionPacketError, GamePacket, Ga
 use reliquary_archiver::export::fribbels::Export;
 #[cfg(feature = "metrics")]
 use reliquary_archiver::metrics;
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::accounts::{Captured, MultiAccountManager};
 use crate::capture::Packet;
@@ -75,7 +75,14 @@ impl CaptureSession {
 
     pub async fn handle_packet(&mut self, packet: Packet) -> Vec<SessionEvent> {
         let bytes = packet.data.len();
+        let source = packet.source_id;
         let mut events = self.decode_packet(packet).await;
+        debug!(
+            source,
+            bytes,
+            events = events.len(),
+            "a packet went through the session (0 events means it was not game traffic)"
+        );
 
         // Anything that got this far was game traffic, whether or not it decoded
         if !events.is_empty() {
@@ -104,7 +111,10 @@ impl CaptureSession {
 
         let sniffer = self.sniffers.entry(source).or_default();
         let packets = match sniffer.receive_packet(packet.data) {
-            Ok(packets) => packets,
+            Ok(packets) => {
+                debug!(source, packets = packets.len(), "the sniffer decoded game packets from this frame");
+                packets
+            }
             Err(NetworkError::ConnectionPacket(ConnectionPacketError::IncorrectPorts)) => {
                 // Not game traffic, which is expected from sources that don't filter by port
                 trace!("ignoring packet with unrelated ports");
@@ -138,6 +148,7 @@ impl CaptureSession {
             if let Some(key) = key {
                 if !self.merger.accept(source, key, now) {
                     // Another source got here first
+                    debug!(source, ?key, "another source delivered this message first, dropping the copy");
                     continue;
                 }
                 delivered += 1;
@@ -193,6 +204,13 @@ impl CaptureSession {
     }
 
     async fn handle_command(&mut self, conv_id: u32, command: GameCommand, events: &mut Vec<SessionEvent>) {
+        debug!(
+            conv_id,
+            command_id = command.command_id,
+            name = command.get_command_name(),
+            "routing a command to the exporter of this conversation"
+        );
+
         if command.command_id == PlayerLoginScRsp {
             info!(conv_id, "detected login start");
         }
@@ -203,6 +221,7 @@ impl CaptureSession {
 
         // Route command to the correct exporter
         let captured = self.manager.lock().await.read_command(conv_id, command);
+        debug!(conv_id, captured = captured.len(), "the exporter reported what it learned from the command");
         events.extend(captured.into_iter().map(SessionEvent::Capture));
     }
 
