@@ -112,7 +112,6 @@ impl CaptureSession {
         let sniffer = self.sniffers.entry(source).or_default();
         let packets = match sniffer.receive_packet(packet.data) {
             Ok(packets) => {
-                debug!(source, packets = packets.len(), "the sniffer decoded game packets from this frame");
                 packets
             }
             Err(NetworkError::ConnectionPacket(ConnectionPacketError::IncorrectPorts)) => {

@@ -69,16 +69,7 @@ pub fn install() {
 pub fn render() -> String {
     // An encoder failing would mean nothing was gathered, so an empty answer is the honest one
     let families = prometheus::default_registry().gather();
-    debug!(families = families.len(), "gathering /metrics from the default Prometheus registry");
-    let text = prometheus::TextEncoder::new().encode_to_string(&families).unwrap_or_default();
-    debug!(
-        bytes = text.len(),
-        currency = text.contains(names::CURRENCY_BALANCE),
-        moves = text.contains(names::CURRENCY_MOVES_TOTAL),
-        materials = text.contains(names::MATERIAL_COUNT),
-        "rendered /metrics"
-    );
-    text
+    prometheus::TextEncoder::new().encode_to_string(&families).unwrap_or_default()
 }
 
 /// What each metric means, so the exposition says more than the name. Descriptions reach the
