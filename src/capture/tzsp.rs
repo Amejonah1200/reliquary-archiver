@@ -1,9 +1,11 @@
 // From <https://web.archive.org/web/20050404125022/http://www.networkchemistry.com/support/appnotes/an001_tzsp.html>
 
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use nom::{Finish, IResult, Parser, bytes::complete::{tag, take}, number};
 use socket2::{Domain, Socket, Type};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::codec::BytesCodec;
 use tracing::{debug, info, trace, warn};
 
@@ -19,6 +21,11 @@ const VERSION: u8 = 0x01;
 /// waits on forever. A login floods the connection with megabytes of commands, and the biggest of
 /// them takes a while to read, so the buffer is sized to let that burst wait rather than be lost.
 const RECEIVE_BUFFER: usize = 8 * 1024 * 1024;
+
+/// How many packets the reader holds while the capture is decoding one, on top of what the socket
+/// holds. The reader only sorts frames into packets, so it keeps draining the socket as fast as it
+/// can; this is where the burst waits while a large command is being turned into exporter state.
+const QUEUE: usize = 2048;
 
 /// The command byte's high nibble is the flags, two of which say what follows the header
 const NO_TAGGED_FIELDS: u8 = 0x80;
@@ -41,40 +48,57 @@ impl TZSPSocket {
 
 impl PacketSource for TZSPSocket {
     fn open(self: Box<Self>) -> crate::capture::Result<PacketStream> {
-        Ok(futures::stream::once(async move {
-            let socket = match listen(&self.listen_address, self.port) {
-                Ok(s) => s,
-                Err(err) => return futures::stream::once(async { Err(err) }).boxed(),
-            };
-            info!(addr = %socket.local_addr().unwrap(), "bound the TZSP listener");
-            tokio_util::udp::UdpFramed::new(socket, BytesCodec::new())
-                .boxed()
-                .map_err(CaptureError::device)
-                .try_filter_map(async |(bytes, addr)| {
-                    trace!(from = %addr, bytes = bytes.len(), "received a TZSP frame");
-                    let frame = match Frame::from_bytes(&bytes) {
-                        Ok(frame) => frame,
-                        Err(e) => return Err(CaptureError::Capture(e)),
-                    };
-                    match frame.packet_data {
-                        Some(data) => {
-                            trace!(from = %addr, bytes = data.len(), "the TZSP frame carried packet data");
-                            Ok(Some(Packet {
-                                source_id: 0,
-                                data: data.into(),
-                            }))
-                        }
-                        None => {
-                            trace!(from = %addr, "the TZSP frame carried no packet data");
-                            Ok(None)
-                        }
+        let socket = listen(&self.listen_address, self.port)?;
+        info!(addr = %socket.local_addr().map_err(CaptureError::device)?, "bound the TZSP listener");
+
+        // Frames are read on a task of their own: decoding the packet one carries takes a while, and
+        // while that happens somebody has to keep taking traffic out of the kernel's queue. The
+        // queue is bounded, so a capture that falls behind far enough slows the reader down rather
+        // than filling memory, and what the kernel drops is what its buffer can't hold.
+        let (frames, packets) = mpsc::channel(QUEUE);
+
+        tokio::spawn(async move {
+            let mut received = tokio_util::udp::UdpFramed::new(socket, BytesCodec::new());
+            while let Some(frame) = received.next().await {
+                let packet = match frame {
+                    Ok((bytes, from)) => {
+                        trace!(from = %from, bytes = bytes.len(), "received a TZSP frame");
+                        packet_in(&bytes)
                     }
-                })
-                .boxed()
-        })
-        .flatten()
-        .boxed())
+                    Err(e) => Err(CaptureError::Capture(Box::new(e))),
+                };
+
+                let sent = match packet {
+                    Ok(Some(packet)) => {
+                        trace!(bytes = packet.data.len(), "the TZSP frame carried packet data");
+                        frames.send(Ok(packet)).await
+                    }
+                    Ok(None) => {
+                        trace!("the TZSP frame carried no packet data");
+                        continue;
+                    }
+                    Err(e) => frames.send(Err(e)).await,
+                };
+
+                if sent.is_err() {
+                    // Nobody is reading anymore
+                    break;
+                }
+            }
+        });
+
+        Ok(ReceiverStream::new(packets).boxed())
     }
+}
+
+/// The packet data a received frame carries, or why the frame couldn't be read. A frame carrying no
+/// packet data is not an error: the mirroring sends those alongside the traffic.
+fn packet_in(bytes: &[u8]) -> crate::capture::Result<Option<Packet>> {
+    let frame = Frame::from_bytes(bytes).map_err(CaptureError::Capture)?;
+    Ok(frame.packet_data.map(|data| Packet {
+        source_id: 0,
+        data: data.into(),
+    }))
 }
 
 /// Opens the listening socket, holding [`RECEIVE_BUFFER`] of traffic in it from the start.
