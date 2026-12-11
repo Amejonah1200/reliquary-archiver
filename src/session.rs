@@ -75,14 +75,7 @@ impl CaptureSession {
 
     pub async fn handle_packet(&mut self, packet: Packet) -> Vec<SessionEvent> {
         let bytes = packet.data.len();
-        let source = packet.source_id;
         let mut events = self.decode_packet(packet).await;
-        debug!(
-            source,
-            bytes,
-            events = events.len(),
-            "a packet went through the session (0 events means it was not game traffic)"
-        );
 
         // Anything that got this far was game traffic, whether or not it decoded
         if !events.is_empty() {
@@ -145,7 +138,7 @@ impl CaptureSession {
             };
 
             if let Some(key) = key {
-                if !self.merger.accept(source, key, now) {
+                if false && !self.merger.accept(source, key, now) {
                     // Another source got here first
                     debug!(source, ?key, "another source delivered this message first, dropping the copy");
                     continue;

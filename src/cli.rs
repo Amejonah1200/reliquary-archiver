@@ -190,8 +190,6 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
             },
         };
 
-        debug!(bytes = packet.data.len(), source = packet.source_id, "the capture loop got a packet");
-
         for event in session.handle_packet(packet).await {
             match event {
                 SessionEvent::Capture(captured) => {
