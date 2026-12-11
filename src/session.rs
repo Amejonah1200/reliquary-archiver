@@ -136,7 +136,7 @@ impl CaptureSession {
             };
 
             if let Some(key) = key {
-                if false && !self.merger.accept(source, key, now) {
+                if !self.merger.accept(source, key, now) {
                     // Another source got here first
                     debug!(source, ?key, "another source delivered this message first, dropping the copy");
                     continue;
