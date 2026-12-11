@@ -11,7 +11,6 @@ use futures::{FutureExt, StreamExt, future, select};
 use reliquary_archiver::export::fribbels::CaptureEvent;
 use reliquary_archiver::export::fribbels::Export;
 use tokio::pin;
-use tokio::sync::RwLock;
 use tracing::{Level, debug, error, info, instrument, warn};
 
 use crate::Args;
@@ -89,11 +88,13 @@ impl TryFrom<&Args> for SourceSpec {
 #[instrument(skip_all)]
 async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Option<Export> {
     // Warps are kept from live traffic only: a recording's pulls would be kept as made now
+    // The service takes commands on a queue of its own, so handing it one needs no lock: only the
+    // queue's receiver decides when a command is read
     #[cfg(feature = "warps")]
     let warps = if source.is_tap() {
         WarpService::start(crate::warps::store::default_path(), log_warp_update)
             .await
-            .map(|s| Arc::new(RwLock::new(s)))
+            .map(Arc::new)
     } else {
         None
     };
@@ -196,9 +197,8 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
 
                     #[cfg(feature = "warps")]
                     if let Some(warps) = &warps {
-                        debug!(uid = captured.uid, "waiting for the warp service's write lock");
-                        warps.write().await.send(WarpCommand::Capture(captured.clone()));
-                        debug!(uid = captured.uid, "the warp service took the capture event");
+                        debug!(uid = captured.uid, "handing the capture event to the warp service");
+                        warps.send(WarpCommand::Capture(captured.clone()));
                     }
 
                     #[cfg(feature = "stream")]
@@ -240,7 +240,7 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
     #[cfg(feature = "warps")]
     if let Some(warps) = &warps {
         debug!("waiting for the warp service to finish the commands it was sent");
-        warps.write().await.finish().await;
+        warps.finish().await;
         debug!("the warp service finished");
     }
 

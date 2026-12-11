@@ -21,7 +21,7 @@ use reliquary_archiver::export::tracking;
 use reliquary_archiver::metrics;
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{RwLock, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 use tokio::task::AbortHandle;
 use tracing::{debug, error, info, warn};
 
@@ -58,8 +58,10 @@ struct WebSocketServerState {
     selected_account_rx: watch::Receiver<Option<u32>>,
     /// How many clients are connected
     client_count: watch::Sender<usize>,
+    /// Who keeps the warp history, when the capture is keeping it. Commands are queued by the
+    /// service itself, so nothing here holds a lock while it waits for one.
     #[cfg(feature = "warps")]
-    warp_service: Option<Arc<RwLock<WarpService>>>,
+    warp_service: Option<Arc<WarpService>>,
 }
 
 impl WebSocketServerState {
@@ -113,7 +115,7 @@ pub async fn start_websocket_server(
     manager: SharedManager,
     captures: broadcast::Sender<Captured>,
     selected_account_rx: watch::Receiver<Option<u32>>,
-    #[cfg(feature = "warps")] warp_service: Option<Arc<RwLock<WarpService>>>,
+    #[cfg(feature = "warps")] warp_service: Option<Arc<WarpService>>,
 ) -> Result<(), ServerError> {
     let state = Arc::new(WebSocketServerState {
         manager,
@@ -239,7 +241,6 @@ async fn pulls_upload_handler(
     mut multipart: Multipart,
 ) -> impl axum::response::IntoResponse {
     let Some(service) = &state.warp_service else { todo!() };
-    let service = service.write().await;
 
     let mut uploading = false;
     loop {
@@ -300,16 +301,15 @@ async fn pulls_download_handler(
     Extension(state): Extension<Arc<WebSocketServerState>>,
 ) -> impl axum::response::IntoResponse {
     let Some(service) = &state.warp_service else { todo!() };
-    let service = service.read().await;
-    let guard_store = service.store.clone();
-    let mut pulls = match guard_store.lock().await.pulls(uid) {
+    let store = service.store.clone();
+    let mut pulls = match store.lock().await.pulls(uid) {
         Ok(pulls) => pulls,
         Err(e) => {
             return Response::builder().status(StatusCode::BAD_REQUEST).body(e.to_string()).unwrap();
         }
     };
     let mut str = Cursor::new(vec![]);
-    export_csv_from_pulls(guard_store, &mut str, uid, &mut pulls)
+    export_csv_from_pulls(store, &mut str, uid, &mut pulls)
         .await
         .expect("TODO: panic message");
     tracking::pulls_downloaded(uid, pulls.len());
@@ -325,9 +325,8 @@ async fn summary_download_handler(
     Extension(state): Extension<Arc<WebSocketServerState>>,
 ) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
-    let service = service.read().await;
-    let guard = service.store.lock().await;
-    match summary(&guard, uid, Timestamp::now()) {
+    let store = service.store.lock().await;
+    match summary(&store, uid, Timestamp::now()) {
         Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
