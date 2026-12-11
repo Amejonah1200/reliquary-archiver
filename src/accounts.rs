@@ -1,8 +1,19 @@
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use reliquary::network::command::GameCommand;
 use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerExporter};
 use tracing::{debug, info, warn};
+
+/// The exporters of every account the capture sees, shared by whoever reads a command and whoever
+/// serves what they know.
+///
+/// Reading a command is heavy CPU work — decoding its protobuf and converting the account's
+/// holdings — so it happens on one of tokio's blocking threads rather than in the capture task,
+/// which keeps that task's runtime thread free to read packets while a command is being read. The
+/// lock is the plain one a worker thread can take with it.
+pub type SharedManager = Arc<Mutex<MultiAccountManager>>;
 
 /// What the capture learned about an account
 #[derive(Debug, Clone)]

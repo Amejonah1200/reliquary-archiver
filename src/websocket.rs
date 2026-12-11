@@ -11,7 +11,6 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{BoxError, Extension, Json, Router};
 use futures::io::Cursor;
-use futures::lock::Mutex;
 use futures::sink::SinkExt;
 use futures::stream::{SplitSink, StreamExt};
 use futures::{AsyncReadExt, TryStreamExt};
@@ -26,7 +25,7 @@ use tokio::sync::{RwLock, broadcast, watch};
 use tokio::task::AbortHandle;
 use tracing::{debug, error, info, warn};
 
-use crate::accounts::{Captured, MultiAccountManager};
+use crate::accounts::{Captured, SharedManager};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
 use crate::warps::service::{WarpService, export_csv_from_pulls, summary};
 
@@ -53,7 +52,7 @@ impl Display for ServerError {
 impl Error for ServerError {}
 
 struct WebSocketServerState {
-    manager: Arc<Mutex<MultiAccountManager>>,
+    manager: SharedManager,
     /// What the capture learns, as whoever runs it hands it on
     captures: broadcast::Sender<Captured>,
     selected_account_rx: watch::Receiver<Option<u32>>,
@@ -65,14 +64,26 @@ struct WebSocketServerState {
 
 impl WebSocketServerState {
     /// Sends the complete state of the account to the client, if there is one to send yet
+    ///
+    /// Building an account's whole export and serializing it is heavy CPU work, so it happens on a
+    /// blocking thread: a client connecting while the capture is reading a packet shouldn't take a
+    /// runtime thread away from it.
     async fn send_initial_scan(&self, uid: u32, sender: &mut SplitSink<WebSocket, Message>) -> Result<(), Box<dyn Error>> {
-        let export = match self.manager.lock().await.account_exporter(uid) {
-            Some(exporter) if exporter.is_initialized() => exporter.export(),
-            _ => None,
-        };
+        let manager = self.manager.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            let manager = manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let export = manager.account_exporter(uid).filter(|exporter| exporter.is_initialized()).and_then(|exporter| exporter.export())?;
+            Some(serde_json::to_string(&OptimizerEvent::InitialScan(&export)))
+        })
+        .await?;
 
-        match export {
-            Some(export) => send_serialized_message(sender, OptimizerEvent::InitialScan(&export)).await,
+        match scan {
+            Some(Ok(message)) => {
+                sender.send(Message::Text(Utf8Bytes::from(message))).await?;
+                Ok(())
+            }
+            Some(Err(e)) => Err(Box::new(e)),
+            // Nothing known of this account yet, so there's nothing to bring it up to date with
             None => Ok(()),
         }
     }
@@ -99,7 +110,7 @@ pub enum PortCommand {
 /// Serves on `port` for as long as the program runs, sending clients what's sent on `captures`
 pub async fn start_websocket_server(
     port: u16,
-    manager: Arc<Mutex<MultiAccountManager>>,
+    manager: SharedManager,
     captures: broadcast::Sender<Captured>,
     selected_account_rx: watch::Receiver<Option<u32>>,
     #[cfg(feature = "warps")] warp_service: Option<Arc<RwLock<WarpService>>>,
@@ -123,7 +134,7 @@ pub async fn start_websocket_server(
 #[cfg(feature = "gui")]
 pub fn start_dynamic_websocket_server(
     mut commands: tokio_stream::wrappers::WatchStream<PortCommand>,
-    manager: Arc<Mutex<MultiAccountManager>>,
+    manager: SharedManager,
     captures: broadcast::Sender<Captured>,
     selected_account_rx: watch::Receiver<Option<u32>>,
 ) -> (

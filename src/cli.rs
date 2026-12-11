@@ -3,10 +3,9 @@
 use std::error::Error;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::lock::Mutex;
 use futures::{FutureExt, StreamExt, future, select};
 #[cfg(feature = "stream")]
 use reliquary_archiver::export::fribbels::CaptureEvent;
