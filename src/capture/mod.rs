@@ -143,6 +143,22 @@ impl SourceSpec {
         matches!(self, SourceSpec::Tap(_))
     }
 
+    /// Whether a source that delivers something it can't parse should be ignored from then on.
+    ///
+    /// Only worth doing when there are other sources to carry on with: capture devices are several,
+    /// and one of them mangling packets doesn't stop the rest. A TZSP listener mirrors a port and
+    /// delivers whatever else passed through it, as one source, so ignoring it would end the
+    /// capture. A recording is read as it was written, and skipping a packet it can't parse is enough.
+    pub fn poisons_sources(&self) -> bool {
+        match self {
+            #[cfg(feature = "pcap")]
+            SourceSpec::Tap(Tap::Pcap) => true,
+            #[cfg(feature = "pktmon")]
+            SourceSpec::Tap(Tap::Pktmon) => true,
+            _ => false,
+        }
+    }
+
     /// Start reading packets from the source
     pub fn open(&self) -> Result<PacketStream> {
         match self {

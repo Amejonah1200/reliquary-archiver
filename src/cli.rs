@@ -156,6 +156,7 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         streaming,
         warps = warps.is_some(),
         export = !args.no_export,
+        poison_sources = source.poisons_sources(),
         tracking = ?reliquary_archiver::export::tracking::Tracking::current(),
         "the capture loop is set up"
     );
@@ -169,7 +170,9 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         let stopped = shutdown.wait().fuse();
     );
 
-    let mut session = CaptureSession::new(manager, true);
+    // Sources are dropped once they stop delivering readable packets, where other sources are
+    // reading as well: a capture that reads everything through one source can't afford that
+    let mut session = CaptureSession::new(manager, source.poisons_sources());
 
     'recv: loop {
         let packet = select! {

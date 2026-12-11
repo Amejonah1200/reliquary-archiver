@@ -53,20 +53,27 @@ pub struct CaptureSession {
     sniffers: HashMap<u64, GameSniffer>,
     merger: SourceMerger,
     manager: SharedManager,
-    /// Sources that sent something that isn't game traffic and are ignored from then on
+    /// Sources that sent something that isn't game traffic and are ignored from then on. Only set
+    /// for captures with several sources, where dropping one leaves the others reading
     poisoned_sources: Option<HashSet<u64>>,
+    /// The kinds of packet that aren't game traffic already reported, so a source mirroring a port
+    /// doesn't say the same thing for every frame it sees
+    ignored_kinds: HashSet<&'static str>,
     stall: StallDetector,
 }
 
 impl CaptureSession {
     /// `poison_sources` makes the session ignore a source for good once it delivers a packet
     /// that can't be parsed, which is what short-lived captures over all network interfaces want.
+    /// A source that carries everything, like a TZSP listener, must not be poisoned: it would take
+    /// the whole capture with it. See [`crate::capture::SourceSpec::poisons_sources`].
     pub fn new(manager: SharedManager, poison_sources: bool) -> Self {
         Self {
             sniffers: HashMap::new(),
             merger: SourceMerger::new(),
             manager,
             poisoned_sources: poison_sources.then(HashSet::new),
+            ignored_kinds: HashSet::new(),
             stall: StallDetector::default(),
         }
     }
@@ -105,9 +112,10 @@ impl CaptureSession {
             Ok(packets) => {
                 packets
             }
-            Err(NetworkError::ConnectionPacket(ConnectionPacketError::IncorrectPorts)) => {
-                // Not game traffic, which is expected from sources that don't filter by port
-                trace!("ignoring packet with unrelated ports");
+            Err(e) if !is_game_traffic(&e) => {
+                // Whatever the port mirrors carries plenty of traffic that isn't the game's, and
+                // that says nothing about the source, so it's skipped rather than counted or fatal
+                self.ignore_packet(source, &e);
                 return events;
             }
             Err(e) => {
@@ -150,6 +158,28 @@ impl CaptureSession {
         events.push(SessionEvent::PacketsDecoded(delivered));
         events.append(&mut delivered_events);
         events
+    }
+
+    /// Says a packet isn't the game's traffic. Only the first of a kind gets a warning: a source
+    /// that sees a whole port delivers these continuously, and a packet that isn't UDP says
+    /// nothing about whether the source works.
+    fn ignore_packet(&mut self, source: u64, error: &NetworkError) {
+        let kind = match error {
+            NetworkError::ConnectionPacket(ConnectionPacketError::IncorrectPorts) => "unrelated ports",
+            NetworkError::ConnectionPacket(ConnectionPacketError::TransportLayerNotUdp) => "not udp",
+            NetworkError::ConnectionPacket(ConnectionPacketError::TransportLayerNotPresent) => "no transport layer",
+            NetworkError::ConnectionPacket(ConnectionPacketError::EtherparsePacketError(_)) => "packet too short to read",
+            _ => "not game traffic",
+        };
+
+        if self.ignored_kinds.insert(kind) {
+            if kind == "no transport layer" {
+                warn!("this error tends to happen when using VPNs or similar programs, disable them and try again");
+            }
+            warn!(source, %error, kind, "ignoring packets that aren't game traffic");
+        } else {
+            trace!(source, %error, kind, "ignoring more packets that aren't game traffic");
+        }
     }
 
     async fn handle_game_packet(&mut self, packet: GamePacket, events: &mut Vec<SessionEvent>) {
@@ -217,13 +247,9 @@ impl CaptureSession {
 
     fn network_error_event(&mut self, error: NetworkError, source_id: u64) -> SessionEvent {
         match error {
-            NetworkError::ConnectionPacket(e) => {
-                if let ConnectionPacketError::TransportLayerNotPresent = e {
-                    warn!("this error tends to happen when using VPNs or similar programs, disable them and try again");
-                }
-
-                // Connection errors are not fatal as all network interfaces are funneled through the same stream
-                // Just mark this source as poisoned and continue listening on other sources
+            // A source that can't read the packets it delivers is of no use to this capture, but
+            // dropping it is only sensible while other sources are reading as well
+            NetworkError::ConnectionPacket(_) => {
                 if let Some(sources) = self.poisoned_sources.as_mut() {
                     sources.insert(source_id);
                     self.sniffers.remove(&source_id);
@@ -316,6 +342,21 @@ fn push_stall_change(events: &mut Vec<SessionEvent>, change: Option<StallChange>
         }
         None => {}
     }
+}
+
+/// Whether a packet that failed to decode can still be the game's traffic. Packets that aren't UDP,
+/// aren't on the game's ports or can't be read at all are whatever else the port carried, which
+/// sources that see everything deliver all the time and says nothing about the source itself.
+fn is_game_traffic(error: &NetworkError) -> bool {
+    !matches!(
+        error,
+        NetworkError::ConnectionPacket(
+            ConnectionPacketError::IncorrectPorts
+                | ConnectionPacketError::TransportLayerNotUdp
+                | ConnectionPacketError::TransportLayerNotPresent
+                | ConnectionPacketError::EtherparsePacketError(_)
+        )
+    )
 }
 
 fn command_error_event(error: &GameCommandError) -> SessionEvent {
