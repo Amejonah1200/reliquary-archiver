@@ -846,12 +846,19 @@ impl Worker {
     }
 
     async fn export_csv(&self, path: PathBuf, uid: u32) -> Option<Notice> {
-        let store = self.store.lock().await;
-        let mut pulls = match store.pulls(uid) {
-            Ok(pulls) => pulls,
-            Err(e) => return Some(Notice::ExportUnreadable(e.to_string())),
+        // The pulls are read and let go of the store before the CSV is written, which reads the
+        // banners and corrections from it again. The same lock can't be taken twice at once, so
+        // holding it across the write waits for a lock this worker itself is holding
+        let mut pulls = {
+            let store = self.store.lock().await;
+            match store.pulls(uid) {
+                Ok(pulls) => pulls,
+                Err(e) => return Some(Notice::ExportUnreadable(e.to_string())),
+            }
         };
-        let file = match tokio::fs::File::open(path.clone()).await {
+        // The export is written, not read back: the file is created rather than opened, so an
+        // export to a path that doesn't exist yet works
+        let file = match tokio::fs::File::create(path.clone()).await {
             Ok(file) => file,
             Err(e) => return Some(Notice::ExportUnreadable(e.to_string())),
         };
