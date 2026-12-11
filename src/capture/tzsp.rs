@@ -2,14 +2,23 @@
 
 use futures::{StreamExt, TryStreamExt};
 use nom::{Finish, IResult, Parser, bytes::complete::{tag, take}, number};
+use socket2::{Domain, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio_util::codec::BytesCodec;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 use crate::capture::{BoxError, CaptureError, Packet, PacketSource, PacketStream};
 
 /// The only version of TZSP that exists
 const VERSION: u8 = 0x01;
+
+/// How much mirrored traffic the listener holds while the capture is busy decoding a packet.
+///
+/// UDP has no flow control, so whatever does not fit in the socket's buffer is dropped without the
+/// capture ever hearing of it, and one dropped datagram is a KCP segment the rest of the connection
+/// waits on forever. A login floods the connection with megabytes of commands, and the biggest of
+/// them takes a while to read, so the buffer is sized to let that burst wait rather than be lost.
+const RECEIVE_BUFFER: usize = 8 * 1024 * 1024;
 
 /// The command byte's high nibble is the flags, two of which say what follows the header
 const NO_TAGGED_FIELDS: u8 = 0x80;
@@ -33,10 +42,7 @@ impl TZSPSocket {
 impl PacketSource for TZSPSocket {
     fn open(self: Box<Self>) -> crate::capture::Result<PacketStream> {
         Ok(futures::stream::once(async move {
-            let socket = match UdpSocket::bind((self.listen_address, self.port))
-                .await
-                .map_err(CaptureError::device)
-            {
+            let socket = match listen(&self.listen_address, self.port) {
                 Ok(s) => s,
                 Err(err) => return futures::stream::once(async { Err(err) }).boxed(),
             };
@@ -69,6 +75,36 @@ impl PacketSource for TZSPSocket {
         .flatten()
         .boxed())
     }
+}
+
+/// Opens the listening socket, holding [`RECEIVE_BUFFER`] of traffic in it from the start.
+///
+/// tokio's `UdpSocket` has no way to set that, so the socket is made with `socket2`, sized before it
+/// is bound (that is when the system decides how much room the queue gets), and handed over. What the
+/// system agreed to is reported: it caps a socket's receive buffer at its own `rmem_max`.
+fn listen(listen_address: &str, port: u16) -> crate::capture::Result<UdpSocket> {
+    use std::net::ToSocketAddrs;
+
+    let address = (listen_address, port)
+        .to_socket_addrs()
+        .map_err(CaptureError::device)?
+        .next()
+        .ok_or_else(|| CaptureError::device(std::io::Error::from(std::io::ErrorKind::InvalidInput)))?;
+
+    let socket = Socket::new(Domain::for_address(address), Type::DGRAM, None).map_err(CaptureError::device)?;
+    // Asking for more than the system allows isn't fatal: it keeps whatever it did give
+    socket.set_recv_buffer_size(RECEIVE_BUFFER).ok();
+    socket.set_nonblocking(true).map_err(CaptureError::device)?;
+    socket.bind(&address.into()).map_err(CaptureError::device)?;
+
+    let held = socket.recv_buffer_size().unwrap_or(RECEIVE_BUFFER);
+    if held < RECEIVE_BUFFER {
+        warn!(bytes = held, asked = RECEIVE_BUFFER, "the system caps what the TZSP listener holds while packets are decoded");
+    } else {
+        debug!(bytes = held, "the TZSP listener holds traffic while packets are decoded");
+    }
+
+    UdpSocket::from_std(std::net::UdpSocket::from(socket)).map_err(CaptureError::device)
 }
 
 /// A received TZSP frame, decoded only as far as it takes to reach the packet data inside it

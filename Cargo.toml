@@ -48,6 +48,8 @@ pcap = { optional = true, git = "https://github.com/rust-pcap/pcap", rev = "f347
 pcaparse = { optional = true, git = "https://github.com/traceflight/pcaparse.git", rev = "f6d0e853d959a4243ad87605425f357cad2e417a", features = ["async-trait", "tokio", "tokio-byteorder"] }
 raxis = { optional = true, git = "https://github.com/emmachase/raxis", rev = "662f22f2ef1c689478a1bb715902120200bd34ce", features = ["tokio"] }
 nom = { optional = true, version = "8.0.0" }
+# Sets the TZSP listener's receive buffer, which tokio's UdpSocket has no way to set
+socket2 = { optional = true, version = "0.6" }
 metrics = { version = "0.24", optional = true }
 metrics-prometheus = { version = "0.11.2", optional = true }
 prometheus = { version = "0.14.0", default-features = false, optional = true }
@@ -108,6 +110,7 @@ pktmon = [
 ]
 tzsp = [
     "dep:nom",
+    "dep:socket2",
     "dep:tokio-util"
 ]
 self-update = [
