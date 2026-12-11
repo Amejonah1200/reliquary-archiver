@@ -220,8 +220,10 @@ impl Tap {
             Tap::PcapPipe(path) => pipe::is_named_pipe(path).then_some(Duration::ZERO),
             #[cfg(feature = "pcap-parser")]
             Tap::PcaparsePipe(_) => None,
+            // A listener that ends has nothing to reopen for, but a socket that stops reading is
+            // worth binding again: the mirroring keeps sending whatever it mirrored
             #[cfg(feature = "tzsp")]
-            Tap::TZSP { .. } => None,
+            Tap::TZSP { .. } => Some(Duration::from_secs(1)),
         }
     }
 

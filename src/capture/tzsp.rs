@@ -59,13 +59,30 @@ impl PacketSource for TZSPSocket {
 
         tokio::spawn(async move {
             let mut received = tokio_util::udp::UdpFramed::new(socket, BytesCodec::new());
+            let mut unreadable: Option<String> = None;
+
             while let Some(frame) = received.next().await {
                 let packet = match frame {
+                    Err(e) => Err(CaptureError::Capture(Box::new(e))),
                     Ok((bytes, from)) => {
                         trace!(from = %from, bytes = bytes.len(), "received a TZSP frame");
-                        packet_in(&bytes)
+                        match packet_in(&bytes) {
+                            Ok(packet) => Ok(packet),
+                            Err(e) => {
+                                // Mirrored traffic carries frames that aren't TZSP at all. They are
+                                // not the listener failing, so they are ignored and the capture
+                                // carries on. Only the first frame of a kind is worth a warning
+                                let reason = e.to_string();
+                                if unreadable.as_ref() == Some(&reason) {
+                                    debug!(%reason, "still reading frames that aren't TZSP");
+                                } else {
+                                    warn!(from = %from, %reason, "a frame the mirroring sent could not be read");
+                                    unreadable = Some(reason);
+                                }
+                                continue;
+                            }
+                        }
                     }
-                    Err(e) => Err(CaptureError::Capture(Box::new(e))),
                 };
 
                 let sent = match packet {
