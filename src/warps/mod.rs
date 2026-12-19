@@ -24,6 +24,8 @@
 
 #[cfg(feature = "warps")]
 pub mod api;
+#[cfg(feature = "art")]
+pub mod art;
 #[cfg(feature = "warps")]
 pub mod authkey;
 #[cfg(feature = "warps")]
