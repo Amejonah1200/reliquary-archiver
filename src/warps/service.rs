@@ -1067,6 +1067,10 @@ pub struct BannerJson {
     pub rate_up: Vec<BannerItemJson>,
     /// What it gives on a lost 50/50, as far as outcomes or a backup told
     pub off: Vec<BannerItemJson>,
+    /// The item the banner's art is filed under: hsr-warp-art, the source of the game's banner
+    /// art, keeps each banner's layers under the 5 star it features rather than under the
+    /// banner's own id. `None` when the banner features no 5 star the baked data rates
+    pub art_item: Option<u32>,
 }
 
 /// Every banner the database knows that belongs to a warp this version knows, by gacha id
@@ -1088,10 +1092,12 @@ fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
         rarity: db.warp_item_rarity(item_id),
     };
     let rate_up: Vec<BannerItemJson> = banner.rate_up.into_iter().map(|item_id| item(item_id)).collect();
-    let title = match rate_up.iter().find(|item| item.rarity == Some(5)) {
+    let featured = rate_up.iter().find(|item| item.rarity == Some(5));
+    let title = match featured {
         Some(featured) if !featured.name.is_empty() => format!("{} — {}", pool.label(), featured.name),
         _ => pool.label().to_string(),
     };
+    let art_item = featured.map(|item| item.item_id);
     Some(BannerJson {
         gacha_id: banner.gacha_id,
         gacha_type: pool.gacha_type(),
@@ -1101,6 +1107,7 @@ fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
         end: banner.end,
         rate_up,
         off: banner.off.into_iter().map(|item_id| item(item_id)).collect(),
+        art_item,
     })
 }
 
@@ -1695,6 +1702,37 @@ mod tests {
         assert_eq!(banners[0].title, format!("Character — {name}"));
         // A banner with no rate ups shows its label alone
         assert_eq!(banners[1].title, "Character");
+    }
+
+    #[test]
+    fn the_banner_points_at_the_item_its_art_is_filed_under() {
+        use reliquary_archiver::export::gacha::Banner;
+        // A 5 star and a 4 star the baked game data rates, whatever this build's data holds
+        let five = (1001..2000).find(|id| get_database().warp_item_rarity(*id) == Some(5)).unwrap();
+        let four = (1001..2000).find(|id| get_database().warp_item_rarity(*id) == Some(4)).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_known_banners(&[
+                Banner {
+                    gacha_id: 2142,
+                    begin: crate::warps::from_second(1_790_000_000),
+                    end: None,
+                    rate_up: vec![four, five],
+                },
+                Banner {
+                    gacha_id: 2143,
+                    begin: crate::warps::from_second(1_790_000_000),
+                    end: None,
+                    rate_up: vec![],
+                },
+            ])
+            .unwrap();
+
+        let banners = banners_json(&store).unwrap();
+        // The art is filed under the 5 star, wherever it sits among the rate ups
+        assert_eq!(banners[0].art_item, Some(five));
+        // A banner with no 5 star the data rates points at nothing
+        assert_eq!(banners[1].art_item, None);
     }
 
     #[test]
