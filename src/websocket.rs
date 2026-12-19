@@ -215,7 +215,8 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
     #[cfg(feature = "art")]
     let service = service
         .route("/info/banners/{id}/art", get(banner_art_handler))
-        .route("/info/banners/{id}/art/{layer}", get(banner_art_layer_handler));
+        .route("/info/banners/{id}/art/{layer}", get(banner_art_layer_handler))
+        .route("/info/art/items/{item}", get(item_icon_handler));
     let service = service
         .route("/ws", get(ws_handler))
         .layer(Extension(state.clone()))
@@ -518,10 +519,38 @@ async fn banner_art_layer_handler(
         Ok(bytes) => bytes,
         Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
     };
-    // The file's own extension, since nothing is converted: hsr-warp-art's files are all JPEG XL,
-    // and anything else is passed through as the bytes it is
-    let content_type = if layer_art.file.ends_with(".jxl") { "image/jxl" } else { "application/octet-stream" };
-    let etag = HeaderValue::from_str(&format!("\"{}\"", manifest.version(&layer_art.file))).expect("a version is hex or a build");
+    art_response(&manifest, &layer_art.file, bytes)
+}
+
+/// An item's icon, exactly as hsr-warp-art has it: the file's own bytes, transformed by nothing.
+/// This is what pairs with the `item_id` the JSON history gives each pull
+#[cfg(feature = "art")]
+async fn item_icon_handler(Path(item): Path<u32>) -> axum::response::Response {
+    let Some(art) = ArtCache::cache() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in").into_response();
+    };
+    let manifest = match art.manifest().await {
+        Ok(manifest) => manifest,
+        Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+    };
+    let Some(file) = manifest.item_icon(item) else {
+        return (StatusCode::NOT_FOUND, "the art has no icon for that item").into_response();
+    };
+    let bytes = match art.file(&manifest, file).await {
+        Ok(bytes) => bytes,
+        Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+    };
+    art_response(&manifest, file, bytes)
+}
+
+/// An art file's bytes, exactly as hsr-warp-art has them, under headers that keep a cached copy
+/// from ever going stale: the manifest's hashes make each file's copy content-addressed, so a
+/// year of caching is safe. Nothing is converted: the file's own extension says what it is, and
+/// hsr-warp-art's files are all JPEG XL
+#[cfg(feature = "art")]
+fn art_response(manifest: &Manifest, file: &str, bytes: Vec<u8>) -> axum::response::Response {
+    let content_type = if file.ends_with(".jxl") { "image/jxl" } else { "application/octet-stream" };
+    let etag = HeaderValue::from_str(&format!("\"{}\"", manifest.version(file))).expect("a version is hex or a build");
     Response::builder()
         .header(header::ETAG, etag)
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
