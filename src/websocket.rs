@@ -27,6 +27,8 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::{debug, error, info, warn};
 
 use crate::accounts::{Captured, SharedManager};
+#[cfg(feature = "art")]
+use crate::warps::art::{ArtCache, BannerArt, Layer, LayerArt, Manifest, Surface};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
 use crate::warps::service::{PullJson, WarpService, banner_json, banners_json, export_csv_from_pulls, json_from_pulls, summary};
 
@@ -210,6 +212,10 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}/summary", get(summary_download_handler))
         .route("/info/banners", get(banners_handler))
         .route("/info/banners/{id}", get(banner_handler));
+    #[cfg(feature = "art")]
+    let service = service
+        .route("/info/banners/{id}/art", get(banner_art_handler))
+        .route("/info/banners/{id}/art/{layer}", get(banner_art_layer_handler));
     let service = service
         .route("/ws", get(ws_handler))
         .layer(Extension(state.clone()))
@@ -452,6 +458,127 @@ async fn banner_handler(Path(id): Path<u32>, Extension(state): Extension<Arc<Web
     }
 }
 
+/// Why a banner whose art is filed under no item can't have its art served
+#[cfg(feature = "art")]
+const NO_ART_ITEM: &str = "that banner features no 5 star the game's data rates, so its art is filed under none";
+
+/// A banner's art, as the manifest lays it out: every layer with where to fetch its file from
+/// this server, and the panel behind them. The files themselves are hsr-warp-art's own, at
+/// `/info/banners/{id}/art/{layer}`
+#[cfg(feature = "art")]
+async fn banner_art_handler(Path(id): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(art) = ArtCache::cache() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in").into_response();
+    };
+    let art_item = match banner_art_item(&state, id).await {
+        Ok(Some(art_item)) => art_item,
+        Ok(None) => return (StatusCode::NOT_FOUND, NO_ART_ITEM).into_response(),
+        Err((status, reason)) => return (status, reason).into_response(),
+    };
+    let (manifest, banner) = match banner_art(art, art_item).await {
+        Ok(art) => art,
+        Err((status, reason)) => return (status, reason).into_response(),
+    };
+    let layers = banner
+        .layers
+        .iter()
+        .cloned()
+        .map(|layer| LayerArtJson { url: format!("/info/banners/{id}/art/{}", layer.layer.name()), layer })
+        .collect();
+    Json(BannerArtJson { art_item, build: manifest.build().to_string(), layers, surface: banner.surface }).into_response()
+}
+
+/// One layer of a banner's art, exactly as hsr-warp-art has it: the file's own bytes, under its
+/// own name, transformed by nothing. The manifest's hashes make each file's copy
+/// content-addressed, so it's cached a year and can never go stale
+#[cfg(feature = "art")]
+async fn banner_art_layer_handler(
+    Path((id, name)): Path<(u32, String)>,
+    Extension(state): Extension<Arc<WebSocketServerState>>,
+) -> axum::response::Response {
+    let Some(layer) = Layer::from_name(&name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(art) = ArtCache::cache() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in").into_response();
+    };
+    let art_item = match banner_art_item(&state, id).await {
+        Ok(Some(art_item)) => art_item,
+        Ok(None) => return (StatusCode::NOT_FOUND, NO_ART_ITEM).into_response(),
+        Err((status, reason)) => return (status, reason).into_response(),
+    };
+    let (manifest, banner) = match banner_art(art, art_item).await {
+        Ok(art) => art,
+        Err((status, reason)) => return (status, reason).into_response(),
+    };
+    let Some(layer_art) = banner.layer(layer) else {
+        return (StatusCode::NOT_FOUND, format!("that banner's art has no {name} layer")).into_response();
+    };
+    let bytes = match art.file(&manifest, &layer_art.file).await {
+        Ok(bytes) => bytes,
+        Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+    };
+    // The file's own extension, since nothing is converted: hsr-warp-art's files are all JPEG XL,
+    // and anything else is passed through as the bytes it is
+    let content_type = if layer_art.file.ends_with(".jxl") { "image/jxl" } else { "application/octet-stream" };
+    let etag = HeaderValue::from_str(&format!("\"{}\"", manifest.version(&layer_art.file))).expect("a version is hex or a build");
+    Response::builder()
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::CONTENT_TYPE, content_type)
+        .body(axum::body::Body::from(bytes))
+        .expect("those headers are all valid")
+        .into_response()
+}
+
+/// The item the banner `id`'s art is filed under, from the database: `None` when the banner
+/// features no 5 star the game's data rates
+#[cfg(feature = "art")]
+async fn banner_art_item(state: &Arc<WebSocketServerState>, id: u32) -> Result<Option<u32>, (StatusCode, String)> {
+    let Some(service) = &state.warp_service else { todo!() };
+    let store = service.store.lock().await;
+    match banner_json(&store, id) {
+        Ok(Some(banner)) => Ok(banner.art_item),
+        Ok(None) => Err((StatusCode::NOT_FOUND, "the database doesn't know that banner".into())),
+        Err(err) => Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string())),
+    }
+}
+
+/// The manifest's entry for the art filed under `art_item`, and the manifest it's from
+#[cfg(feature = "art")]
+async fn banner_art(art: &ArtCache, art_item: u32) -> Result<(Arc<Manifest>, BannerArt), (StatusCode, String)> {
+    let manifest = art.manifest().await.map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
+    let banner = manifest
+        .banner(art_item)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "the art has none of that banner".to_string()))?
+        .clone();
+    Ok((manifest, banner))
+}
+
+/// A banner's art as [`banner_art_handler`] serves it
+#[cfg(feature = "art")]
+#[derive(Serialize)]
+struct BannerArtJson {
+    /// The item the art is filed under, as `/info/banners/{id}`'s `art_item` has it
+    art_item: u32,
+    /// The game build the art is from
+    build: String,
+    layers: Vec<LayerArtJson>,
+    /// What the game puts behind the art, when it's more than the art's own back layer
+    surface: Option<Surface>,
+}
+
+/// One layer of a banner's art, with where to fetch its file from this server
+#[cfg(feature = "art")]
+#[derive(Serialize)]
+struct LayerArtJson {
+    url: String,
+    /// What the manifest has of the layer: its placement on the canvas and where the figure's
+    /// weight sits on it
+    #[serde(flatten)]
+    layer: LayerArt,
+}
+
 async fn send_serialized_message<T: Serialize>(sender: &mut SplitSink<WebSocket, Message>, message: T) -> Result<(), Box<dyn Error>> {
     let message = serde_json::to_string(&message)?;
     sender.send(Message::Text(Utf8Bytes::from(message))).await?;
@@ -599,5 +726,57 @@ mod tests {
         assert_eq!(times(kept), ["2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
         // A time that isn't a time is refused
         assert!(narrowed(records, &query(None, None, Some("yesterday".into()), None)).is_none());
+    }
+
+    #[cfg(feature = "art")]
+    #[tokio::test]
+    async fn a_banners_art_is_found_by_the_item_its_history_points_at() {
+        use crate::warps::art::Source;
+        use crate::warps::store::Store;
+        use reliquary_archiver::export::database::get_database;
+        use reliquary_archiver::export::gacha::Banner;
+
+        // A 5 star the baked game data rates, wherever this build's data holds it
+        let five = (1001..2000).find(|id| get_database().warp_item_rarity(*id) == Some(5)).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_known_banners(&[Banner {
+                gacha_id: 2142,
+                begin: crate::warps::from_second(1_790_000_000),
+                end: None,
+                rate_up: vec![five],
+            }])
+            .unwrap();
+        // The art is filed under the banner's 5 star, as the database points at it
+        let art_item = banner_json(&store, 2142).unwrap().unwrap().art_item.unwrap();
+        assert_eq!(art_item, five);
+
+        // A folder standing in for the art's source, with the manifest keyed by that 5 star
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-art-route-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.json"),
+            serde_json::json!({
+                "game": {"build": "20261029-0524"},
+                "banners": {
+                    "character": {
+                        five.to_string(): {"layers": [{"layer": "avatar", "file": format!("characters/{five}/avatar.jxl")}]}
+                    }
+                },
+                "files": {},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let art = ArtCache::new(Source::Folder(dir.clone()), dir.join("cache"));
+
+        let (manifest, banner) = banner_art(&art, art_item).await.expect("the art has the banner");
+        assert_eq!(manifest.build(), "20261029-0524");
+        assert_eq!(banner.layers[0].file, format!("characters/{five}/avatar.jxl"));
+        // An item no art was made for has none
+        let (status, _) = banner_art(&art, art_item + 1).await.unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
