@@ -106,6 +106,12 @@ struct Args {
     #[arg(short = 'p', long, default_value_t = 23313)]
     websocket_port: u16,
 
+    /// Origin a browser page is allowed to fetch from the server, e.g. http://localhost:5173.
+    /// Given more than once, or comma separated. When none is given, any origin is allowed
+    #[cfg(feature = "stream")]
+    #[arg(long = "cors-origin", value_delimiter = ',', env = "RELIQUARY_ARCHIVER_CORS_ORIGINS")]
+    cors_origins: Vec<String>,
+
     /// How verbose the output should be, can be set up to 3 times. Has no effect if RUST_LOG is set
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,

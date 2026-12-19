@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path};
-use axum::http::{Response, StatusCode, header};
+use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{BoxError, Extension, Json, Router};
@@ -23,6 +23,7 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio::task::AbortHandle;
+use tower_http::cors::{Any, CorsLayer};
 use tracing::{debug, error, info, warn};
 
 use crate::accounts::{Captured, SharedManager};
@@ -109,13 +110,15 @@ pub enum PortCommand {
     Close,
 }
 
-/// Serves on `port` for as long as the program runs, sending clients what's sent on `captures`
+/// Serves on `port` for as long as the program runs, sending clients what's sent on `captures`.
+/// Browsers may fetch from `cors_origins`, or from any origin when that list is empty
 pub async fn start_websocket_server(
     port: u16,
     manager: SharedManager,
     captures: broadcast::Sender<Captured>,
     selected_account_rx: watch::Receiver<Option<u32>>,
     #[cfg(feature = "warps")] warp_service: Option<Arc<WarpService>>,
+    cors_origins: Vec<String>,
 ) -> Result<(), ServerError> {
     let state = Arc::new(WebSocketServerState {
         manager,
@@ -126,7 +129,7 @@ pub async fn start_websocket_server(
         warp_service,
     });
 
-    serve(port, &state).await.map(|_| ())
+    serve(port, &state, &cors_origins).await.map(|_| ())
 }
 
 /// Serves on the port `commands` asked for last, until it asks to close.
@@ -161,7 +164,7 @@ pub fn start_dynamic_websocket_server(
         while let Some(command) = commands.next().await {
             match command {
                 PortCommand::Close => stop(&mut running),
-                PortCommand::Open(port) => match serve(port, &state).await {
+                PortCommand::Open(port) => match serve(port, &state, &[]).await {
                     Ok(server) => {
                         stop(&mut running);
                         port_tx.send(Ok(server.0)).ok();
@@ -188,7 +191,7 @@ fn stop(running: &mut Option<(u16, AbortHandle)>) {
 }
 
 /// Starts serving on `port` (any free one for 0). Returns the port and what stops the server.
-async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, AbortHandle), ServerError> {
+async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[String]) -> Result<(u16, AbortHandle), ServerError> {
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
 
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| match e.kind() {
@@ -208,6 +211,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
     let service = service
         .route("/ws", get(ws_handler))
         .layer(Extension(state.clone()))
+        .layer(cors_layer(cors_origins))
         .into_make_service();
 
     let task = tokio::spawn(async move {
@@ -218,6 +222,26 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>) -> Result<(u16, Abo
     });
 
     Ok((local_addr.port(), task.abort_handle()))
+}
+
+/// The CORS layer: `cors_origins` are the origins a browser page may fetch from, or any origin
+/// when the list is empty. The preflight requests browser pages send first are answered here
+fn cors_layer(cors_origins: &[String]) -> CorsLayer {
+    let layer = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    if cors_origins.is_empty() {
+        return layer.allow_origin(Any);
+    }
+    let mut allowed: Vec<HeaderValue> = Vec::new();
+    for origin in cors_origins {
+        match origin.parse() {
+            Ok(value) => allowed.push(value),
+            Err(e) => warn!(origin = %origin, %e, "that isn't a usable CORS origin, leaving it out"),
+        }
+    }
+    if allowed.is_empty() {
+        warn!("no usable CORS origin was configured, no browser page is allowed to fetch");
+    }
+    layer.allow_origin(allowed)
 }
 
 /// Everything counted so far, in the text format Prometheus scrapes. The route is only there when

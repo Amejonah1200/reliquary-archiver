@@ -43,6 +43,8 @@ serde_with = "3.12.0"
 open = "5.3.2"
 tracing-log = "0.2.0"
 axum = { optional = true, version = "0.8.3", features = ["ws", "tracing", "multipart", "json"] }
+# Sends the CORS headers that let a browser page fetch from the server, and answers the preflight
+tower-http = { optional = true, version = "0.6", features = ["cors"] }
 # unreleased 3.0: sets immediate mode on Windows (rust-pcap/pcap#381) and reports a vanished interface as its own error
 pcap = { optional = true, git = "https://github.com/rust-pcap/pcap", rev = "f3476f62e45740e84595754386612f4e354d152a", features = ["capture-stream"] }
 pcaparse = { optional = true, git = "https://github.com/traceflight/pcaparse.git", rev = "f6d0e853d959a4243ad87605425f357cad2e417a", features = ["async-trait", "tokio", "tokio-byteorder"] }
@@ -95,7 +97,7 @@ gui = [
     "windows/Win32_System_Registry",
     "windows-registry"
 ]
-stream = ["dep:axum"]
+stream = ["dep:axum", "dep:tower-http"]
 # Keeps every warp in a database, synced with the game's history
 warps = ["dep:rusqlite", "dep:lz-str", "dep:reqwest", "dep:rustls", "dep:url", "dep:regex", "dep:tokio-util"]
 pcap = ["dep:pcap"]

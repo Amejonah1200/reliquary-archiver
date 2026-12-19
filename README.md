@@ -47,6 +47,7 @@ Options:
       --timeout <TIMEOUT>        How long to wait in seconds until timeout is triggered for live captures [default: 120]
   -s, --stream                   Host a websocket server to stream relic/lc updates in real-time. This will disable the timeout
   -p, --websocket-port <PORT>    Port to listen on for the websocket server, [default: 23313]
+      --cors-origin <CORS_ORIGINS>  Origin a browser page is allowed to fetch from the server, e.g. http://localhost:5173. Given more than once, or comma separated. When none is given, any origin is allowed
   -v, --verbose...               How verbose the output should be, can be set up to 3 times. Has no effect if RUST_LOG is set
   -l, --log-path <LOG_PATH>      Path to output log to
       --json                     Print out all log lines in JSON format instead of the default text format
