@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::extract::{Multipart, Path};
+use axum::extract::{Multipart, Path, Query};
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -19,7 +19,7 @@ use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerEvent};
 use reliquary_archiver::export::tracking;
 #[cfg(feature = "metrics")]
 use reliquary_archiver::metrics;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio::task::AbortHandle;
@@ -28,7 +28,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::accounts::{Captured, SharedManager};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
-use crate::warps::service::{WarpService, banner_json, banners_json, export_csv_from_pulls, json_from_pulls, summary};
+use crate::warps::service::{PullJson, WarpService, banner_json, banners_json, export_csv_from_pulls, json_from_pulls, summary};
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -321,12 +321,56 @@ async fn pulls_upload_handler(
     }
 }
 
+/// What a `GET /accounts/{uid}/pulls` request may ask to narrow the history by
+#[cfg(feature = "warps")]
+#[derive(Deserialize)]
+struct PullQuery {
+    /// Only the pulls of this warp type
+    gacha_type: Option<u32>,
+    /// Only the pulls of this banner
+    gacha_id: Option<u32>,
+    /// Only the pulls from this time on, as RFC 3339 or Unix seconds
+    since: Option<String>,
+    /// At most this many, the newest
+    limit: Option<usize>,
+}
+
+/// The records the query keeps: of its pool, banner and time, the newest `limit` of those. `None`
+/// for a `since` that isn't a time. The outcomes are worked out over the whole history before
+/// this, so what a pull turned out to be doesn't change with what's asked for
+#[cfg(feature = "warps")]
+fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Option<Vec<PullJson>> {
+    let since = match query.since.as_deref() {
+        Some(text) => {
+            let time = text.parse::<Timestamp>().ok().or_else(|| Timestamp::from_second(text.parse().ok()?).ok())?;
+            // The records' times are written the same way, so they compare in order as strings
+            Some(time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+        }
+        None => None,
+    };
+    let mut kept: Vec<PullJson> = records
+        .into_iter()
+        .filter(|record| {
+            query.gacha_type.is_none_or(|gacha_type| record.gacha_type == gacha_type)
+                && query.gacha_id.is_none_or(|gacha_id| record.gacha_id == gacha_id)
+                && since.as_deref().is_none_or(|since| record.time.as_str() >= since)
+        })
+        .collect();
+    if let Some(limit) = query.limit {
+        let drop = kept.len().saturating_sub(limit);
+        kept.drain(..drop);
+    }
+    Some(kept)
+}
+
 /// The account's pulls as JSON: the same records the CSV export writes, with `id` a string, so
-/// the 19-digit ids keep their last digits in JavaScript
+/// the 19-digit ids keep their last digits in JavaScript. The query narrows them by pool, banner,
+/// time and size
 #[cfg(feature = "warps")]
 async fn pulls_json_handler(
     Path(uid): Path<u32>,
     Extension(state): Extension<Arc<WebSocketServerState>>,
+    Query(query): Query<PullQuery>,
 ) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
     let store = service.store.clone();
@@ -337,7 +381,14 @@ async fn pulls_json_handler(
         }
     };
     let guard = store.lock().await;
-    Json(json_from_pulls(&guard, uid, &mut pulls)).into_response()
+    let records = json_from_pulls(&guard, uid, &mut pulls);
+    match narrowed(records, &query) {
+        Some(records) => Json(records).into_response(),
+        None => {
+            let since = query.since.as_deref().unwrap_or_default();
+            (StatusCode::BAD_REQUEST, format!("'{since}' isn't a time, as RFC 3339 or Unix seconds")).into_response()
+        }
+    }
 }
 
 #[cfg(feature = "warps")]
@@ -492,4 +543,61 @@ async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
 
     let client_count = state.count_clients(-1);
     info!(clients = client_count, "client disconnected");
+}
+
+#[cfg(all(test, feature = "warps"))]
+mod tests {
+    use super::*;
+
+    fn record(gacha_type: u32, gacha_id: u32, time: &str) -> PullJson {
+        PullJson {
+            id: Some("1700000000000000067".into()),
+            uid: 801234567,
+            gacha_type,
+            pool: "Character",
+            gacha_id,
+            item_id: 20000,
+            name: String::new(),
+            rarity: 3,
+            time: time.to_string(),
+            request_no: None,
+            batch_index: 0,
+            result: None,
+        }
+    }
+
+    #[test]
+    fn the_history_query_narrows_by_pool_banner_time_and_size() {
+        let records = vec![
+            record(11, 2142, "2023-11-14T22:13:20Z"),
+            record(12, 3142, "2023-11-14T22:14:20Z"),
+            record(11, 2142, "2023-11-14T22:15:20Z"),
+            record(11, 2143, "2023-11-14T22:16:20Z"),
+        ];
+        let query = |gacha_type: Option<u32>, gacha_id: Option<u32>, since: Option<&str>, limit: Option<usize>| PullQuery {
+            gacha_type,
+            gacha_id,
+            since: since.map(str::to_string),
+            limit,
+        };
+        let times = |records: Vec<PullJson>| records.into_iter().map(|record| record.time).collect::<Vec<_>>();
+
+        // All of them, in the order they were made
+        assert_eq!(narrowed(records.clone(), &query(None, None, None, None)).unwrap().len(), 4);
+        // One warp type
+        let kept = narrowed(records.clone(), &query(Some(11), None, None, None)).unwrap();
+        assert_eq!(times(kept), ["2023-11-14T22:13:20Z", "2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
+        // One banner
+        let kept = narrowed(records.clone(), &query(None, Some(2142), None, None)).unwrap();
+        assert_eq!(times(kept), ["2023-11-14T22:13:20Z", "2023-11-14T22:15:20Z"]);
+        // From a time on, as RFC 3339 or as Unix seconds
+        let kept = narrowed(records.clone(), &query(None, None, Some("2023-11-14T22:15:20Z".into()), None)).unwrap();
+        assert_eq!(times(kept), ["2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
+        assert_eq!(narrowed(records.clone(), &query(None, None, Some("1700000000".into()), None)).unwrap().len(), 4);
+        // The newest few
+        let kept = narrowed(records.clone(), &query(None, None, None, Some(2))).unwrap();
+        assert_eq!(times(kept), ["2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
+        // A time that isn't a time is refused
+        assert!(narrowed(records, &query(None, None, Some("yesterday".into()), None)).is_none());
+    }
 }
