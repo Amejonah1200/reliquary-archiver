@@ -1037,8 +1037,18 @@ pub fn json_from_pulls(store: &Store, uid: u32, pulls: &mut [Pull]) -> Vec<PullJ
     pulls.iter().zip(&outcomes).map(|(pull, outcome)| PullJson::from(pull, outcome, |item| db.warp_item_name(item))).collect()
 }
 
+/// An item a banner features or gives, as `/info/banners` serves it: its id, and the name and
+/// star rating the baked game data knows of it, `None` and empty when it knows neither
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BannerItemJson {
+    pub item_id: u32,
+    pub name: String,
+    pub rarity: Option<u8>,
+}
+
 /// A banner as `/info/banners` serves it: which warp it is, when it ran — `None` for one that
-/// doesn't end — and what it features and gives on a lost 50/50. Names are left out: neither the
+/// doesn't end — and what it features and gives on a lost 50/50, each item with the name and
+/// star rating the baked game data knows of it. A banner's own name is left out: neither the
 /// game's packets nor Star Rail Station's list has them
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BannerJson {
@@ -1049,9 +1059,9 @@ pub struct BannerJson {
     pub begin: Option<Timestamp>,
     pub end: Option<Timestamp>,
     /// The items with a raised rate, 5 and 4 stars
-    pub rate_up: Vec<u32>,
+    pub rate_up: Vec<BannerItemJson>,
     /// What it gives on a lost 50/50, as far as outcomes or a backup told
-    pub off: Vec<u32>,
+    pub off: Vec<BannerItemJson>,
 }
 
 /// Every banner the database knows that belongs to a warp this version knows, by gacha id
@@ -1066,14 +1076,20 @@ pub fn banner_json(store: &Store, gacha_id: u32) -> rusqlite::Result<Option<Bann
 
 fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
     let pool = Pool::from_gacha_id(banner.gacha_id)?;
+    let db = get_database();
+    let item = |item_id: u32| BannerItemJson {
+        item_id,
+        name: db.warp_item_name(item_id).unwrap_or_default(),
+        rarity: db.warp_item_rarity(item_id),
+    };
     Some(BannerJson {
         gacha_id: banner.gacha_id,
         gacha_type: pool.gacha_type(),
         pool: pool.label(),
         begin: banner.begin,
         end: banner.end,
-        rate_up: banner.rate_up,
-        off: banner.off,
+        rate_up: banner.rate_up.into_iter().map(|item_id| item(item_id)).collect(),
+        off: banner.off.into_iter().map(|item_id| item(item_id)).collect(),
     })
 }
 
@@ -1624,8 +1640,13 @@ mod tests {
         assert_eq!(banner.pool, "Character");
         assert_eq!(banner.begin, Some(crate::warps::from_second(1_790_000_000)));
         assert_eq!(banner.end, Some(crate::warps::from_second(1_792_000_000)));
-        assert_eq!(banner.rate_up, vec![1511, 1213]);
-        assert_eq!(banner.off, vec![1501]);
+        assert_eq!(banner.rate_up.iter().map(|item| item.item_id).collect::<Vec<_>>(), [1511, 1213]);
+        assert_eq!(banner.off.iter().map(|item| item.item_id).collect::<Vec<_>>(), [1501]);
+        // What the baked game data knows of each item joins what the banners say
+        for item in banner.rate_up.iter().chain(&banner.off) {
+            assert_eq!(item.name, get_database().warp_item_name(item.item_id).unwrap_or_default());
+            assert_eq!(item.rarity, get_database().warp_item_rarity(item.item_id));
+        }
 
         assert_eq!(banner_json(&store, 2142).unwrap().map(|b| b.gacha_id), Some(2142));
         assert_eq!(banner_json(&store, 9999).unwrap(), None);
