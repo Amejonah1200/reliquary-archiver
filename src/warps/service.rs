@@ -1056,6 +1056,11 @@ pub struct BannerJson {
     /// The game's warp type number, as the history numbers it
     pub gacha_type: u32,
     pub pool: &'static str,
+    /// The banner's name to show: its pool's label, then the name of the 5 star it features —
+    /// nothing has a banner's own name, the game's packets and Star Rail Station's list alike, so
+    /// this stands in for one, the way the warp screen shows a pool's label over its featured
+    /// item's name. The label alone when no featured 5 star's name is known
+    pub title: String,
     pub begin: Option<Timestamp>,
     pub end: Option<Timestamp>,
     /// The items with a raised rate, 5 and 4 stars
@@ -1082,13 +1087,19 @@ fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
         name: db.warp_item_name(item_id).unwrap_or_default(),
         rarity: db.warp_item_rarity(item_id),
     };
+    let rate_up: Vec<BannerItemJson> = banner.rate_up.into_iter().map(|item_id| item(item_id)).collect();
+    let title = match rate_up.iter().find(|item| item.rarity == Some(5)) {
+        Some(featured) if !featured.name.is_empty() => format!("{} — {}", pool.label(), featured.name),
+        _ => pool.label().to_string(),
+    };
     Some(BannerJson {
         gacha_id: banner.gacha_id,
         gacha_type: pool.gacha_type(),
         pool: pool.label(),
+        title,
         begin: banner.begin,
         end: banner.end,
-        rate_up: banner.rate_up.into_iter().map(|item_id| item(item_id)).collect(),
+        rate_up,
         off: banner.off.into_iter().map(|item_id| item(item_id)).collect(),
     })
 }
@@ -1650,6 +1661,40 @@ mod tests {
 
         assert_eq!(banner_json(&store, 2142).unwrap().map(|b| b.gacha_id), Some(2142));
         assert_eq!(banner_json(&store, 9999).unwrap(), None);
+    }
+
+    #[test]
+    fn the_banner_title_names_its_pool_and_the_five_star_it_features() {
+        use reliquary_archiver::export::gacha::Banner;
+        // A 5 star the baked game data knows of by both name and rating, whatever this build's
+        // data holds
+        let five = (1001..2000)
+            .find(|id| get_database().warp_item_rarity(*id) == Some(5) && get_database().warp_item_name(*id).is_some())
+            .unwrap();
+        let name = get_database().warp_item_name(five).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_known_banners(&[
+                Banner {
+                    gacha_id: 2142,
+                    begin: crate::warps::from_second(1_790_000_000),
+                    end: None,
+                    rate_up: vec![five, 1213],
+                },
+                Banner {
+                    gacha_id: 2143,
+                    begin: crate::warps::from_second(1_790_000_000),
+                    end: None,
+                    rate_up: vec![],
+                },
+            ])
+            .unwrap();
+
+        let banners = banners_json(&store).unwrap();
+        // The featured 5 star's name follows the pool's label
+        assert_eq!(banners[0].title, format!("Character — {name}"));
+        // A banner with no rate ups shows its label alone
+        assert_eq!(banners[1].title, "Character");
     }
 
     #[test]
