@@ -184,6 +184,17 @@ pub struct AccountState {
     pub last_error: Option<String>,
 }
 
+/// A banner as the database knows it: what it features, what it gives on a lost 50/50, and when
+/// it ran. `begin` is `None` for a banner pieced together from outcomes alone
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredBanner {
+    pub gacha_id: u32,
+    pub rate_up: Vec<u32>,
+    pub off: Vec<u32>,
+    pub begin: Option<Timestamp>,
+    pub end: Option<Timestamp>,
+}
+
 /// What a merge did
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Merged {
@@ -818,6 +829,30 @@ impl Store {
                     rate_up: serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default(),
                     begin: from_second(row.get(2)?),
                     end: Some(row.get::<_, i64>(3)?).filter(|&end| end != 0).map(from_second),
+                })
+            })?
+            .collect()
+    }
+
+    /// Every banner the database knows, begun or not, by gacha id
+    pub fn banners(&self) -> rusqlite::Result<Vec<StoredBanner>> {
+        let mut statement = self.conn.prepare("SELECT gacha_id, rate_up, off, begin, end FROM banners ORDER BY gacha_id")?;
+        statement
+            .query_map([], |row| {
+                let list = |column: usize| -> rusqlite::Result<Vec<u32>> {
+                    let text: String = row.get(column)?;
+                    Ok(serde_json::from_str(&text).unwrap_or_default())
+                };
+                Ok(StoredBanner {
+                    gacha_id: row.get(0)?,
+                    rate_up: list(1)?,
+                    off: list(2)?,
+                    begin: row.get::<_, Option<i64>>(3)?.map(from_second),
+                    // 0, or nothing at all, for a banner that doesn't end
+                    end: match row.get::<_, Option<i64>>(4)? {
+                        Some(end) if end != 0 => Some(from_second(end)),
+                        _ => None,
+                    },
                 })
             })?
             .collect()

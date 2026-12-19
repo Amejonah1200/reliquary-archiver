@@ -28,7 +28,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::accounts::{Captured, SharedManager};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
-use crate::warps::service::{WarpService, export_csv_from_pulls, json_from_pulls, summary};
+use crate::warps::service::{WarpService, banner_json, banners_json, export_csv_from_pulls, json_from_pulls, summary};
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -207,7 +207,9 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
     let service = service
         .route("/accounts/{uid}/pulls", get(pulls_json_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/pulls/csv", get(pulls_download_handler))
-        .route("/accounts/{uid}/summary", get(summary_download_handler));
+        .route("/accounts/{uid}/summary", get(summary_download_handler))
+        .route("/info/banners", get(banners_handler))
+        .route("/info/banners/{id}", get(banner_handler));
     let service = service
         .route("/ws", get(ws_handler))
         .layer(Extension(state.clone()))
@@ -371,6 +373,30 @@ async fn summary_download_handler(
     let store = service.store.lock().await;
     match summary(&store, uid, Timestamp::now()) {
         Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// Every banner the database knows, as JSON: what it features and when it ran. The baked list
+/// from Star Rail Station and what the capture has seen are both in the database
+#[cfg(feature = "warps")]
+async fn banners_handler(Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    let store = service.store.lock().await;
+    match banners_json(&store) {
+        Ok(banners) => Json(banners).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// The banner `id`, or 404 when the database doesn't know it
+#[cfg(feature = "warps")]
+async fn banner_handler(Path(id): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    let store = service.store.lock().await;
+    match banner_json(&store, id) {
+        Ok(Some(banner)) => Json(banner).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }

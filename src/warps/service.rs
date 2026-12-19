@@ -32,7 +32,7 @@ pub use super::notice::Notice;
 use super::reconcile::{LiveKey, group_live, group_requests};
 use super::srs::{self, Profile};
 use super::stats::{Correction, Corrections, Outcome, Place, PoolStats, RecentPull, pool_stats, recorded_outcomes};
-use super::store::{AccountState, KeyOrigin, Store, StoredKey};
+use super::store::{AccountState, KeyOrigin, StoredBanner, Store, StoredKey};
 use super::{Pool, Pull, Sources, csv, hour_of, shift};
 use crate::accounts::Captured;
 
@@ -1037,6 +1037,46 @@ pub fn json_from_pulls(store: &Store, uid: u32, pulls: &mut [Pull]) -> Vec<PullJ
     pulls.iter().zip(&outcomes).map(|(pull, outcome)| PullJson::from(pull, outcome, |item| db.warp_item_name(item))).collect()
 }
 
+/// A banner as `/info/banners` serves it: which warp it is, when it ran — `None` for one that
+/// doesn't end — and what it features and gives on a lost 50/50. Names are left out: neither the
+/// game's packets nor Star Rail Station's list has them
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BannerJson {
+    pub gacha_id: u32,
+    /// The game's warp type number, as the history numbers it
+    pub gacha_type: u32,
+    pub pool: &'static str,
+    pub begin: Option<Timestamp>,
+    pub end: Option<Timestamp>,
+    /// The items with a raised rate, 5 and 4 stars
+    pub rate_up: Vec<u32>,
+    /// What it gives on a lost 50/50, as far as outcomes or a backup told
+    pub off: Vec<u32>,
+}
+
+/// Every banner the database knows that belongs to a warp this version knows, by gacha id
+pub fn banners_json(store: &Store) -> rusqlite::Result<Vec<BannerJson>> {
+    Ok(store.banners()?.into_iter().filter_map(banner_json_of).collect())
+}
+
+/// The banner `gacha_id`, when the database knows it and it belongs to a warp this version knows
+pub fn banner_json(store: &Store, gacha_id: u32) -> rusqlite::Result<Option<BannerJson>> {
+    Ok(store.banners()?.into_iter().find(|banner| banner.gacha_id == gacha_id).and_then(banner_json_of))
+}
+
+fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
+    let pool = Pool::from_gacha_id(banner.gacha_id)?;
+    Some(BannerJson {
+        gacha_id: banner.gacha_id,
+        gacha_type: pool.gacha_type(),
+        pool: pool.label(),
+        begin: banner.begin,
+        end: banner.end,
+        rate_up: banner.rate_up,
+        off: banner.off,
+    })
+}
+
 /// Fetches the pools' new pulls, up to the first pool that fails, and why it failed. `progress`
 /// is who to tell how far it got, as the busy state of which job, if anyone
 async fn fetch(key: HistoryKey, pools: &[Pool], known: &HashSet<i64>, progress: Option<(Report, Job)>) -> (Vec<Pull>, Option<ApiError>) {
@@ -1554,6 +1594,41 @@ mod tests {
         // Nothing is known of the banner's rate ups, so there's no outcome
         assert_eq!(json["result"], serde_json::Value::Null);
         assert_eq!(json["request_no"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_banner_info_serves_what_the_database_knows() {
+        use reliquary_archiver::export::gacha::Banner;
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_known_banners(&[Banner {
+                gacha_id: 2142,
+                begin: crate::warps::from_second(1_790_000_000),
+                end: Some(crate::warps::from_second(1_792_000_000)),
+                rate_up: vec![1511, 1213],
+            }])
+            .unwrap();
+        // What outcomes told about the banner joins what the game described
+        let mut learned = RateUps::new();
+        learned.insert(2142, Featured {
+            items: [1511].into_iter().collect(),
+            not: [1501].into_iter().collect(),
+        });
+        store.add_rate_ups(&learned).unwrap();
+
+        let banners = banners_json(&store).unwrap();
+        assert_eq!(banners.len(), 1);
+        let banner = &banners[0];
+        assert_eq!(banner.gacha_id, 2142);
+        assert_eq!(banner.gacha_type, 11);
+        assert_eq!(banner.pool, "Character");
+        assert_eq!(banner.begin, Some(crate::warps::from_second(1_790_000_000)));
+        assert_eq!(banner.end, Some(crate::warps::from_second(1_792_000_000)));
+        assert_eq!(banner.rate_up, vec![1511, 1213]);
+        assert_eq!(banner.off, vec![1501]);
+
+        assert_eq!(banner_json(&store, 2142).unwrap().map(|b| b.gacha_id), Some(2142));
+        assert_eq!(banner_json(&store, 9999).unwrap(), None);
     }
 
     #[test]
