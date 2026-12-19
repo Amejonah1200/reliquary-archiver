@@ -31,7 +31,7 @@ use super::api::{self, ApiError, Client, HistoryKey};
 pub use super::notice::Notice;
 use super::reconcile::{LiveKey, group_live, group_requests};
 use super::srs::{self, Profile};
-use super::stats::{Correction, Corrections, Place, PoolStats, RecentPull, pool_stats, recorded_outcomes};
+use super::stats::{Correction, Corrections, Outcome, Place, PoolStats, RecentPull, pool_stats, recorded_outcomes};
 use super::store::{AccountState, KeyOrigin, Store, StoredKey};
 use super::{Pool, Pull, Sources, csv, hour_of, shift};
 use crate::accounts::Captured;
@@ -975,6 +975,68 @@ pub async fn export_csv_from_pulls<AW: AsyncWrite + std::marker::Unpin>(
     path.write_all(text.as_bytes()).await
 }
 
+/// One pull as the JSON history serves it: the CSV's columns, with `id` a string — pull ids are
+/// 19-digit numbers that lose their last digits as a JavaScript number — `null` where the CSV has
+/// an empty field, and `time` an RFC 3339 time in UTC, as the CSV writes it
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PullJson {
+    pub id: Option<String>,
+    pub uid: u32,
+    pub gacha_type: u32,
+    pub pool: &'static str,
+    pub gacha_id: u32,
+    pub item_id: u32,
+    pub name: String,
+    pub rarity: u8,
+    pub time: String,
+    pub request_no: Option<u32>,
+    pub batch_index: u8,
+    /// `won`, `lost` or `guaranteed`, `None` when that isn't known from a record of the banner
+    pub result: Option<&'static str>,
+}
+
+impl PullJson {
+    fn from(pull: &Pull, outcome: &Outcome, name: impl Fn(u32) -> Option<String>) -> Self {
+        Self {
+            id: pull.id.map(|id| id.to_string()),
+            uid: pull.uid,
+            gacha_type: pull.pool.gacha_type(),
+            pool: pull.pool.label(),
+            gacha_id: pull.gacha_id,
+            item_id: pull.item_id,
+            name: name(pull.item_id).unwrap_or_default(),
+            rarity: pull.rarity,
+            time: pull.time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            request_no: pull.request_no,
+            batch_index: pull.batch_index,
+            result: match outcome {
+                Outcome::Won => Some("won"),
+                Outcome::Lost => Some("lost"),
+                Outcome::Guaranteed => Some("guaranteed"),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// The pulls as the JSON history serves them, in the order given, which is sorted here the way
+/// the CSV export sorts them
+pub fn json_from_pulls(store: &Store, uid: u32, pulls: &mut [Pull]) -> Vec<PullJson> {
+    pulls.sort_by_key(Pull::sort_key);
+    let db = get_database();
+    let rate_ups = store.rate_ups().unwrap_or_else(|e| {
+        warn!(%e, "couldn't read what banners feature, serving without outcomes");
+        Default::default()
+    });
+    let complete = store.account(uid).is_ok_and(|account| history_complete(&account, pulls));
+    let corrections = store.corrections(uid).unwrap_or_else(|e| {
+        warn!(%e, "couldn't read the corrections, serving without them");
+        Default::default()
+    });
+    let outcomes = recorded_outcomes(pulls, &rate_ups, &corrections, complete, |item| db.warp_item_rarity(item));
+    pulls.iter().zip(&outcomes).map(|(pull, outcome)| PullJson::from(pull, outcome, |item| db.warp_item_name(item))).collect()
+}
+
 /// Fetches the pools' new pulls, up to the first pool that fails, and why it failed. `progress`
 /// is who to tell how far it got, as the busy state of which job, if anyone
 async fn fetch(key: HistoryKey, pools: &[Pool], known: &HashSet<i64>, progress: Option<(Report, Job)>) -> (Vec<Pull>, Option<ApiError>) {
@@ -1456,6 +1518,42 @@ mod tests {
         };
         let guard_from = from.store.lock().await;
         assert_eq!(outcomes(&guard_into), outcomes(&guard_from));
+    }
+
+    #[test]
+    fn the_json_history_serves_ids_as_strings_and_times_as_rfc_3339() {
+        const UID: u32 = 801234567;
+        let mut store = Store::open_in_memory().unwrap();
+        let pull = Pull {
+            id: Some(1_700_000_000_000_000_067),
+            uid: UID,
+            pool: Pool::Character,
+            gacha_id: 2142,
+            item_id: 1006,
+            rarity: 5,
+            time: crate::warps::from_second(1_700_000_000),
+            request_no: None,
+            batch_index: 0,
+            sources: Sources::API,
+            row: None,
+        };
+        store.merge_history(UID, &[pull], Sources::API).unwrap();
+        let mut pulls = store.pulls(UID).unwrap();
+        let records = json_from_pulls(&store, UID, &mut pulls);
+        assert_eq!(records.len(), 1);
+        let json = serde_json::to_value(&records[0]).unwrap();
+        // The 19-digit id would lose its last digits as a JavaScript number, so it's a string
+        assert_eq!(json["id"], serde_json::json!("1700000000000000067"));
+        assert_eq!(json["time"], serde_json::json!("2023-11-14T22:13:20Z"));
+        assert_eq!(json["uid"], serde_json::json!(UID));
+        assert_eq!(json["gacha_type"], serde_json::json!(11));
+        assert_eq!(json["pool"], serde_json::json!("Character"));
+        assert_eq!(json["gacha_id"], serde_json::json!(2142));
+        assert_eq!(json["item_id"], serde_json::json!(1006));
+        assert_eq!(json["rarity"], serde_json::json!(5));
+        // Nothing is known of the banner's rate ups, so there's no outcome
+        assert_eq!(json["result"], serde_json::Value::Null);
+        assert_eq!(json["request_no"], serde_json::Value::Null);
     }
 
     #[test]

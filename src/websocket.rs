@@ -8,7 +8,7 @@ use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path};
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{BoxError, Extension, Json, Router};
 use futures::io::Cursor;
 use futures::sink::SinkExt;
@@ -28,7 +28,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::accounts::{Captured, SharedManager};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
-use crate::warps::service::{WarpService, export_csv_from_pulls, summary};
+use crate::warps::service::{WarpService, export_csv_from_pulls, json_from_pulls, summary};
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -205,7 +205,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
     let service = service.route("/metrics", get(metrics_handler));
     #[cfg(feature = "warps")]
     let service = service
-        .route("/accounts/{uid}/pulls", post(pulls_upload_handler))
+        .route("/accounts/{uid}/pulls", get(pulls_json_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/pulls/csv", get(pulls_download_handler))
         .route("/accounts/{uid}/summary", get(summary_download_handler));
     let service = service
@@ -317,6 +317,25 @@ async fn pulls_upload_handler(
             ".csv file or starrailstation-backup_YYYY-MM-DD.dat file".to_string(),
         )
     }
+}
+
+/// The account's pulls as JSON: the same records the CSV export writes, with `id` a string, so
+/// the 19-digit ids keep their last digits in JavaScript
+#[cfg(feature = "warps")]
+async fn pulls_json_handler(
+    Path(uid): Path<u32>,
+    Extension(state): Extension<Arc<WebSocketServerState>>,
+) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    let store = service.store.clone();
+    let mut pulls = match store.lock().await.pulls(uid) {
+        Ok(pulls) => pulls,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
+    };
+    let guard = store.lock().await;
+    Json(json_from_pulls(&guard, uid, &mut pulls)).into_response()
 }
 
 #[cfg(feature = "warps")]
