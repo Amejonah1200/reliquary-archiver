@@ -303,7 +303,18 @@ impl Manifest {
             .flat_map(|kind| by_id(&json["banners"][kind]))
             .filter_map(|(id, entry)| Some((id, BannerArt::parse(entry)?)))
             .collect();
-        let items = by_id(&json["art"]["item"]).filter_map(|(id, slots)| string(&slots["icon"]).map(|icon| (id, icon))).collect();
+        let mut items: HashMap<u32, String> = by_id(&json["art"]["item"])
+            .filter_map(|(id, slots)| string(&slots["icon"]).map(|icon| (id, icon)))
+            .collect();
+        // Characters' and light cones' icons live under their own art, by the same ids the
+        // history carries; the items' own section keeps its entry where an id is in both
+        for kind in ["character", "light_cone"] {
+            for (id, slots) in by_id(&json["art"][kind]) {
+                if let Some(icon) = string(&slots["icon"]) {
+                    items.entry(id).or_insert(icon);
+                }
+            }
+        }
         let hashes = json["files"]
             .as_object()
             .into_iter()
@@ -323,7 +334,7 @@ impl Manifest {
         self.banners.get(&item)
     }
 
-    /// An item's icon, when the manifest has one
+    /// An item's icon — a material's, a character's or a light cone's — when the manifest has one
     pub fn item_icon(&self, item: u32) -> Option<&str> {
         self.items.get(&item).map(String::as_str)
     }
@@ -590,7 +601,15 @@ mod tests {
             }
         },
         "art": {
-            "item": {"20001": {"icon": "items/20001.jxl"}}
+            "item": {"20001": {"icon": "items/20001.jxl"}},
+            "character": {
+                "1009": {
+                    "icon": "characters/1009/icon.jxl",
+                    "portrait": "characters/1009/portrait.jxl",
+                    "preview": "characters/1009/preview.jxl"
+                }
+            },
+            "light_cone": {"23001": {"icon": "light_cones/23001/icon.jxl"}}
         },
         "files": {
             "characters/1006/avatar.jxl": {
@@ -613,6 +632,9 @@ mod tests {
         // The banners are keyed by the featured item, and a banner no art was made for is absent
         assert!(manifest.banner(1005).is_none());
         assert_eq!(manifest.item_icon(20001), Some("items/20001.jxl"));
+        // Characters' and light cones' icons come from their own art, by the same ids
+        assert_eq!(manifest.item_icon(1009), Some("characters/1009/icon.jxl"));
+        assert_eq!(manifest.item_icon(23001), Some("light_cones/23001/icon.jxl"));
         assert_eq!(manifest.item_icon(1), None);
     }
 
