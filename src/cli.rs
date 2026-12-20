@@ -222,7 +222,11 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
                             selected.send(Some(captured.uid)).ok();
                             info!(uid = captured.uid, "selected the account for WebSocket streaming");
                         }
-                        debug!(uid = captured.uid, subscribers = captures.receiver_count(), "broadcast the capture event to WebSocket clients");
+                        debug!(
+                            uid = captured.uid,
+                            subscribers = captures.receiver_count(),
+                            "broadcast the capture event to WebSocket clients"
+                        );
                         captures.send(captured).ok();
                     }
 
@@ -280,9 +284,13 @@ fn log_warp_update(update: Update) {
         Update::Notice(notice) => {
             let detail = notice.detail().unwrap_or_default();
             match &notice {
-                Notice::Synced { added, confirmed, waiting } => info!(added = *added, confirmed = *confirmed, waiting = *waiting, detail = %detail, "{}", notice.title()),
+                Notice::Synced { added, confirmed, waiting } => {
+                    info!(added = *added, confirmed = *confirmed, waiting = *waiting, detail = %detail, "{}", notice.title())
+                }
                 Notice::SrsImported { new, known } => info!(new = *new, known = *known, detail = %detail, "{}", notice.title()),
-                Notice::CsvImported { new, known, without_id } => info!(new = *new, known = *known, without_id = *without_id, detail = %detail, "{}", notice.title()),
+                Notice::CsvImported { new, known, without_id } => {
+                    info!(new = *new, known = *known, without_id = *without_id, detail = %detail, "{}", notice.title())
+                }
                 Notice::Exported { pulls, path } => info!(pulls = *pulls, path = %path.display(), detail = %detail, "{}", notice.title()),
                 Notice::KeyOfAnotherAccount { other } => error!(other_uid = *other, detail = %detail, "{}", notice.title()),
                 Notice::ProfileOfAnotherAccount { uid } => error!(uid = *uid, detail = %detail, "{}", notice.title()),

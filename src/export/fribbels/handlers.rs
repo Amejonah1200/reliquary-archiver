@@ -62,7 +62,11 @@ impl OptimizerExporter {
         let relics: Vec<Relic> = relics.iter().filter_map(|r| export_proto_relic(self.database, r)).collect();
         for relic in &relics {
             if !baseline {
-                let action = if self.relics.contains_key(&relic._uid) { "updated" } else { "added" };
+                let action = if self.relics.contains_key(&relic._uid) {
+                    "updated"
+                } else {
+                    "added"
+                };
                 tracking::relic(self.uid, action, relic);
             }
             self.relics.insert(relic._uid, relic.clone());
@@ -74,7 +78,11 @@ impl OptimizerExporter {
             .collect();
         for light_cone in &light_cones {
             if !baseline {
-                let action = if self.light_cones.contains_key(&light_cone._uid) { "updated" } else { "added" };
+                let action = if self.light_cones.contains_key(&light_cone._uid) {
+                    "updated"
+                } else {
+                    "added"
+                };
                 tracking::light_cone(self.uid, action, light_cone);
             }
             self.light_cones.insert(light_cone._uid, light_cone.clone());
@@ -98,7 +106,12 @@ impl OptimizerExporter {
             // where the count is where the balance stands rather than what a packet moved
             let previous = self.materials.get(&material.id).map(|previous| previous.count);
             if material.is_credit() {
-                tracking::currency(self.uid, "Credit", material.count, previous.map(|before| material.count as i64 - before as i64));
+                tracking::currency(
+                    self.uid,
+                    "Credit",
+                    material.count,
+                    previous.map(|before| material.count as i64 - before as i64),
+                );
             } else if !baseline {
                 tracking::material(self.uid, material, previous.map(|before| material.count as i64 - before as i64));
             }
@@ -238,8 +251,18 @@ impl OptimizerExporter {
                 oneric_shards_delta = self.gacha.oneric_shards as i64 - before.oneric_shards as i64,
                 "PlayerSyncScNotify carried the account's gacha currency"
             );
-            tracking::currency(self.uid, "stellar jade", self.gacha.stellar_jade, Some(self.gacha.stellar_jade as i64 - before.stellar_jade as i64));
-            tracking::currency(self.uid, "oneeric shard", self.gacha.oneric_shards, Some(self.gacha.oneric_shards as i64 - before.oneric_shards as i64));
+            tracking::currency(
+                self.uid,
+                "stellar jade",
+                self.gacha.stellar_jade,
+                Some(self.gacha.stellar_jade as i64 - before.stellar_jade as i64),
+            );
+            tracking::currency(
+                self.uid,
+                "oneeric shard",
+                self.gacha.oneric_shards,
+                Some(self.gacha.oneric_shards as i64 - before.oneric_shards as i64),
+            );
 
             events.push(CaptureEvent::FundsChanged(self.gacha));
         }
@@ -349,7 +372,10 @@ impl OptimizerExporter {
         }
         let banner = self.banners.get(&gacha.gacha_id).cloned();
         if banner.is_none() {
-            warn!(gacha_id = gacha.gacha_id, "gacha info not found, the optimizer won't get this pull's pity");
+            warn!(
+                gacha_id = gacha.gacha_id,
+                "gacha info not found, the optimizer won't get this pull's pity"
+            );
         }
         let items: Vec<PulledItem> = gacha
             .gacha_item_list
@@ -358,10 +384,19 @@ impl OptimizerExporter {
                 let item_id = item.gacha_item.item_id;
                 let rarity = self.database.warp_item_rarity(item_id);
                 if rarity.is_none() {
-                    warn!(item_id, "pulled an item of unknown rarity, the optimizer won't get this pull's pity");
+                    warn!(
+                        item_id,
+                        "pulled an item of unknown rarity, the optimizer won't get this pull's pity"
+                    );
                 }
                 let name = self.database.warp_item_name(item_id);
-                tracking::pulled_item(self.uid, gacha.gacha_id, item_id, name.as_deref().unwrap_or("unknown to this version"), rarity);
+                tracking::pulled_item(
+                    self.uid,
+                    gacha.gacha_id,
+                    item_id,
+                    name.as_deref().unwrap_or("unknown to this version"),
+                    rarity,
+                );
                 PulledItem { item_id, rarity }
             })
             .collect();

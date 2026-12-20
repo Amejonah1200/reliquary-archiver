@@ -109,9 +109,7 @@ impl CaptureSession {
 
         let sniffer = self.sniffers.entry(source).or_default();
         let packets = match sniffer.receive_packet(packet.data) {
-            Ok(packets) => {
-                packets
-            }
+            Ok(packets) => packets,
             Err(e) if !is_game_traffic(&e) => {
                 // Whatever the port mirrors carries plenty of traffic that isn't the game's, and
                 // that says nothing about the source, so it's skipped rather than counted or fatal
@@ -241,7 +239,11 @@ impl CaptureSession {
 
         // Route command to the correct exporter
         let captured = read_command(self.manager.clone(), conv_id, command).await;
-        debug!(conv_id, captured = captured.len(), "the exporter reported what it learned from the command");
+        debug!(
+            conv_id,
+            captured = captured.len(),
+            "the exporter reported what it learned from the command"
+        );
         events.extend(captured.into_iter().map(SessionEvent::Capture));
     }
 

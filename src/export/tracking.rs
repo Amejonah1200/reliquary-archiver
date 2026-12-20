@@ -229,8 +229,12 @@ pub fn material(uid: Option<u32>, material: &Material, delta: Option<i64>) {
         return;
     }
     match delta {
-        Some(delta) => info!(target: TARGET, uid, kind = "material", id = material.id, name = %material.name, num = material.count, delta, "material count"),
-        None => info!(target: TARGET, uid, kind = "material", id = material.id, name = %material.name, num = material.count, "material count first seen"),
+        Some(delta) => {
+            info!(target: TARGET, uid, kind = "material", id = material.id, name = %material.name, num = material.count, delta, "material count")
+        }
+        None => {
+            info!(target: TARGET, uid, kind = "material", id = material.id, name = %material.name, num = material.count, "material count first seen")
+        }
     }
 }
 
@@ -282,9 +286,10 @@ pub fn pulls_downloaded(uid: u32, num: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     // `with_filter` and `Registry::with` are trait methods, so they need their traits in scope
     use tracing_subscriber::prelude::*;
+
+    use super::*;
 
     /// The mode is one global, so the tests that set it run one at a time
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

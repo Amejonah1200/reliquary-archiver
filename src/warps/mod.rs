@@ -295,4 +295,3 @@ mod tests {
         assert!(Uid(100000001).is_mainland() && !Uid(602857786).is_mainland());
     }
 }
-

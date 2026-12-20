@@ -20,6 +20,7 @@ use reliquary_archiver::export::gacha::Banner;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
+
 use super::api::HistoryKey;
 use super::reconcile::{self, LiveRow};
 use super::stats::{Correction, Corrections, Featured, Outcome, POOL_START, Place, RateUps};
@@ -323,9 +324,9 @@ impl Store {
 
     /// The account's pulls. A pull from a warp type this version doesn't know is left out
     pub fn pulls(&self, uid: u32) -> rusqlite::Result<Vec<Pull>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, pool, gacha_id, item_id, rarity, time, request_no, batch_index, sources, rowid FROM pulls WHERE uid = ?1")?;
+        let mut statement = self.conn.prepare(
+            "SELECT id, pool, gacha_id, item_id, rarity, time, request_no, batch_index, sources, rowid FROM pulls WHERE uid = ?1",
+        )?;
         let rows = statement.query_map([uid], |row| {
             let Some(pool) = known_pool(row, 1)? else {
                 return Ok(None);
@@ -411,9 +412,7 @@ impl Store {
                 return Ok(false);
             }
             let counter: Option<u32> = tx
-                .query_row("SELECT request_counter FROM accounts WHERE uid = ?1", [uid], |row| {
-                    row.get(0)
-                })
+                .query_row("SELECT request_counter FROM accounts WHERE uid = ?1", [uid], |row| row.get(0))
                 .optional()?
                 .flatten();
             if let Some(counter) = counter.filter(|&counter| n <= counter) {
@@ -581,10 +580,9 @@ impl Store {
                     "UPDATE OR IGNORE corrections SET anchor = ?4 WHERE uid = ?1 AND pool = ?2 AND anchor = ?3 AND place = 'after'",
                     params![uid, pool, rowid, earlier],
                 )?;
-                tx.execute(
-                    "DELETE FROM corrections WHERE uid = ?1 AND pool = ?2 AND anchor = ?3",
-                    params![uid, pool, rowid],
-                )?;
+                tx.execute("DELETE FROM corrections WHERE uid = ?1 AND pool = ?2 AND anchor = ?3", params![
+                    uid, pool, rowid
+                ])?;
             }
             dropped += stale.len();
         }
@@ -594,9 +592,9 @@ impl Store {
 
     /// The account's corrections, by pool
     pub fn corrections(&self, uid: u32) -> rusqlite::Result<std::collections::HashMap<Pool, Corrections>> {
-        let mut statement = self.conn.prepare(
-            "SELECT pool, anchor, place, pity5, pity4, guarantee5, guarantee4, outcome FROM corrections WHERE uid = ?1",
-        )?;
+        let mut statement = self
+            .conn
+            .prepare("SELECT pool, anchor, place, pity5, pity4, guarantee5, guarantee4, outcome FROM corrections WHERE uid = ?1")?;
         let rows = statement.query_map([uid], |row| {
             let Some(pool) = known_pool(row, 0)? else {
                 return Ok(None);
@@ -665,7 +663,9 @@ impl Store {
         let mut kept = 0;
         for (pool, id, place, correction) in corrections {
             let anchor: Option<i64> = tx
-                .query_row("SELECT rowid FROM pulls WHERE uid = ?1 AND id = ?2", params![uid, id], |row| row.get(0))
+                .query_row("SELECT rowid FROM pulls WHERE uid = ?1 AND id = ?2", params![uid, id], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             let Some(anchor) = anchor else { continue };
             kept += tx.execute(
@@ -795,7 +795,9 @@ impl Store {
                     relics, light_cones, characters, materials, last_export
              FROM accounts WHERE nickname IS NOT NULL OR last_export IS NOT NULL ORDER BY last_export DESC",
         )?;
-        Ok(rows.query_map([], |row| Ok((row.get::<_, u32>(0)?, export_state_from(row, 1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        Ok(rows
+            .query_map([], |row| Ok((row.get::<_, u32>(0)?, export_state_from(row, 1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// What an account's login and saved export say about it, or nothing when neither has been kept
@@ -895,7 +897,9 @@ impl Store {
 
     /// Every banner the database knows, begun or not, by gacha id
     pub fn banners(&self) -> rusqlite::Result<Vec<StoredBanner>> {
-        let mut statement = self.conn.prepare("SELECT gacha_id, rate_up, off, begin, end FROM banners ORDER BY gacha_id")?;
+        let mut statement = self
+            .conn
+            .prepare("SELECT gacha_id, rate_up, off, begin, end FROM banners ORDER BY gacha_id")?;
         statement
             .query_map([], |row| {
                 let list = |column: usize| -> rusqlite::Result<Vec<u32>> {
@@ -967,7 +971,10 @@ fn export_state_from(row: &Row, first: usize) -> rusqlite::Result<ExportState> {
         trailblazer: row.get(first + 3)?,
         // Funds are only known once both balances have arrived
         funds: match (row.get::<_, Option<u32>>(first + 4)?, row.get::<_, Option<u32>>(first + 5)?) {
-            (Some(stellar_jade), Some(oneric_shards)) => Some(GachaFunds { stellar_jade, oneric_shards }),
+            (Some(stellar_jade), Some(oneric_shards)) => Some(GachaFunds {
+                stellar_jade,
+                oneric_shards,
+            }),
             _ => None,
         },
         credit: row.get(first + 6)?,
@@ -1053,10 +1060,7 @@ mod tests {
             banner: None,
             items: items
                 .into_iter()
-                .map(|item_id| fribbels::PulledItem {
-                    item_id,
-                    rarity: Some(3),
-                })
+                .map(|item_id| fribbels::PulledItem { item_id, rarity: Some(3) })
                 .collect(),
         }
     }
@@ -1158,22 +1162,31 @@ mod tests {
         };
         store.set_correction(UID, Pool::Character, POOL_START, Place::After, &set).unwrap();
         assert_eq!(store.corrections(UID).unwrap()[&Pool::Character][&(POOL_START, Place::After)], set);
-        store.set_correction(UID, Pool::Character, POOL_START, Place::After, &Correction::default()).unwrap();
+        store
+            .set_correction(UID, Pool::Character, POOL_START, Place::After, &Correction::default())
+            .unwrap();
         assert!(store.corrections(UID).unwrap().is_empty());
     }
 
     #[test]
     fn a_correction_after_a_dropped_live_pull_moves_to_the_pull_before() {
         let mut store = Store::open_in_memory().unwrap();
-        store.merge_history(UID, &[history(1777245000000100086, 1001, 20000, 1000)], Sources::API).unwrap();
+        store
+            .merge_history(UID, &[history(1777245000000100086, 1001, 20000, 1000)], Sources::API)
+            .unwrap();
         store.record_live(UID, &live(7, 1001, vec![20001], 2000)).unwrap();
         let pulls = store.pulls(UID).unwrap();
-        let (kept, live) = (pulls.iter().find(|p| p.id.is_some()).unwrap(), pulls.iter().find(|p| p.id.is_none()).unwrap());
+        let (kept, live) = (
+            pulls.iter().find(|p| p.id.is_some()).unwrap(),
+            pulls.iter().find(|p| p.id.is_none()).unwrap(),
+        );
         let set = Correction {
             pity5: Some(40),
             ..Default::default()
         };
-        store.set_correction(UID, Pool::Standard, live.row.unwrap(), Place::After, &set).unwrap();
+        store
+            .set_correction(UID, Pool::Standard, live.row.unwrap(), Place::After, &set)
+            .unwrap();
         assert_eq!(store.drop_stale_live(UID, &[Pool::Standard], from_second(5000)).unwrap(), 1);
         let corrections = store.corrections(UID).unwrap();
         assert_eq!(corrections[&Pool::Standard][&(kept.row.unwrap(), Place::After)], set);
@@ -1182,7 +1195,9 @@ mod tests {
     #[test]
     fn corrections_from_an_import_are_pinned_by_id_and_leave_the_users_alone() {
         let mut store = Store::open_in_memory().unwrap();
-        store.merge_history(UID, &[history(1777245000000100086, 2005, 1006, 1000)], Sources::SRS).unwrap();
+        store
+            .merge_history(UID, &[history(1777245000000100086, 2005, 1006, 1000)], Sources::SRS)
+            .unwrap();
         let row = store.pulls(UID).unwrap()[0].row.unwrap();
         let at = |pity5| Correction {
             pity5: Some(pity5),
@@ -1213,7 +1228,9 @@ mod tests {
                 not: [1003].into(),
             })]))
             .unwrap();
-        store.add_known_banners(&[banner(2142, vec![1]), banner(2005, vec![1006, 1002])]).unwrap();
+        store
+            .add_known_banners(&[banner(2142, vec![1]), banner(2005, vec![1006, 1002])])
+            .unwrap();
         let known = store.rate_ups().unwrap();
         assert_eq!(known[&2142].items, [1511].into());
         assert_eq!(known[&2005].items, [1006, 1002].into());
@@ -1326,7 +1343,12 @@ mod tests {
         // A key alone makes an account known, without any pull of it
         let other = UID + 1;
         store
-            .set_authkey(other, &HistoryKey::for_account(other, "secret".into()), KeyOrigin::Link, from_second(500))
+            .set_authkey(
+                other,
+                &HistoryKey::for_account(other, "secret".into()),
+                KeyOrigin::Link,
+                from_second(500),
+            )
             .unwrap();
 
         let held = store.held_accounts().unwrap();
@@ -1340,7 +1362,16 @@ mod tests {
 
         // A sync and a saved export are received too, and count as seen when newer than the pulls
         store.set_synced(UID, from_second(4000), None).unwrap();
-        store.set_currency(UID, GachaFunds { stellar_jade: 1, oneric_shards: 1 }, from_second(5000)).unwrap();
+        store
+            .set_currency(
+                UID,
+                GachaFunds {
+                    stellar_jade: 1,
+                    oneric_shards: 1,
+                },
+                from_second(5000),
+            )
+            .unwrap();
         let mine = store.held_accounts().unwrap().into_iter().find(|held| held.uid == UID).unwrap();
         assert_eq!(mine.last_seen(), Some(from_second(5000)));
     }
@@ -1401,11 +1432,18 @@ mod tests {
 
         // The login alone makes the account known, before any warp of it
         store
-            .set_account_info(UID, &AccountInfo { nickname: "Trailblazer".into(), level: 60, world_level: 6 })
+            .set_account_info(UID, &AccountInfo {
+                nickname: "Trailblazer".into(),
+                level: 60,
+                world_level: 6,
+            })
             .unwrap();
         assert_eq!(store.accounts().unwrap(), vec![UID]);
         let after_login = store.export_state(UID).unwrap().unwrap();
-        assert_eq!((after_login.nickname.as_deref(), after_login.level, after_login.world_level), (Some("Trailblazer"), Some(60), Some(6)));
+        assert_eq!(
+            (after_login.nickname.as_deref(), after_login.level, after_login.world_level),
+            (Some("Trailblazer"), Some(60), Some(6))
+        );
         assert_eq!(after_login.funds, None);
         assert_eq!(after_login.last_export, None);
 
@@ -1413,9 +1451,20 @@ mod tests {
             source: "reliquary_archiver",
             build: "test",
             version: 4,
-            metadata: fribbels::Metadata { uid: Some(UID), trailblazer: Some("Stelle") },
-            gacha: GachaFunds { stellar_jade: 100, oneric_shards: 5 },
-            materials: vec![fribbels::Material { id: 2, name: "Credit".into(), count: 50, expire_time: None }],
+            metadata: fribbels::Metadata {
+                uid: Some(UID),
+                trailblazer: Some("Stelle"),
+            },
+            gacha: GachaFunds {
+                stellar_jade: 100,
+                oneric_shards: 5,
+            },
+            materials: vec![fribbels::Material {
+                id: 2,
+                name: "Credit".into(),
+                count: 50,
+                expire_time: None,
+            }],
             light_cones: vec![fribbels::LightCone::default(), fribbels::LightCone::default()],
             relics: vec![fribbels::Relic::default()],
             characters: vec![fribbels::Character::default()],
@@ -1425,7 +1474,13 @@ mod tests {
 
         let saved = store.export_state(UID).unwrap().unwrap();
         assert_eq!(saved.trailblazer.as_deref(), Some("Stelle"));
-        assert_eq!(saved.funds, Some(GachaFunds { stellar_jade: 100, oneric_shards: 5 }));
+        assert_eq!(
+            saved.funds,
+            Some(GachaFunds {
+                stellar_jade: 100,
+                oneric_shards: 5
+            })
+        );
         assert_eq!(
             (saved.relics, saved.light_cones, saved.characters, saved.materials),
             (Some(1), Some(2), Some(1), Some(1))
@@ -1439,16 +1494,35 @@ mod tests {
         // last since nothing of theirs was exported
         store.save_export(UID + 1, &export, from_second(300)).unwrap();
         store
-            .set_account_info(UID + 2, &AccountInfo { nickname: "Another".into(), level: 10, world_level: 2 })
+            .set_account_info(UID + 2, &AccountInfo {
+                nickname: "Another".into(),
+                level: 10,
+                world_level: 2,
+            })
             .unwrap();
         let kept: Vec<u32> = store.export_states().unwrap().into_iter().map(|(uid, _)| uid).collect();
         assert_eq!(kept, vec![UID + 1, UID, UID + 2]);
         assert_eq!(store.export_states().unwrap()[2].1.funds, None);
 
         // Currency that moves after the export was saved updates the account without rewriting it
-        store.set_currency(UID, GachaFunds { stellar_jade: 200, oneric_shards: 30 }, from_second(200)).unwrap();
+        store
+            .set_currency(
+                UID,
+                GachaFunds {
+                    stellar_jade: 200,
+                    oneric_shards: 30,
+                },
+                from_second(200),
+            )
+            .unwrap();
         let moved = store.export_state(UID).unwrap().unwrap();
-        assert_eq!(moved.funds, Some(GachaFunds { stellar_jade: 200, oneric_shards: 30 }));
+        assert_eq!(
+            moved.funds,
+            Some(GachaFunds {
+                stellar_jade: 200,
+                oneric_shards: 30
+            })
+        );
         assert_eq!(moved.last_export, Some(from_second(200)));
 
         // An account neither logged in nor exported has nothing kept
@@ -1463,7 +1537,11 @@ mod tests {
         old.pragma_update(None, "user_version", 2).unwrap();
         let store = Store::setup(old).unwrap();
         store
-            .set_account_info(UID, &AccountInfo { nickname: "a".into(), level: 3, world_level: 4 })
+            .set_account_info(UID, &AccountInfo {
+                nickname: "a".into(),
+                level: 3,
+                world_level: 4,
+            })
             .unwrap();
         assert_eq!(store.export_state(UID).unwrap().unwrap().nickname.as_deref(), Some("a"));
     }

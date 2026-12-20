@@ -1,7 +1,8 @@
 // From <https://web.archive.org/web/20050404125022/http://www.networkchemistry.com/support/appnotes/an001_tzsp.html>
 
 use futures::StreamExt;
-use nom::{Finish, IResult, Parser, bytes::complete::{tag, take}, number};
+use nom::bytes::complete::{tag, take};
+use nom::{Finish, IResult, Parser, number};
 use socket2::{Domain, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -140,7 +141,11 @@ fn listen(listen_address: &str, port: u16) -> crate::capture::Result<UdpSocket> 
 
     let held = socket.recv_buffer_size().unwrap_or(RECEIVE_BUFFER);
     if held < RECEIVE_BUFFER {
-        warn!(bytes = held, asked = RECEIVE_BUFFER, "the system caps what the TZSP listener holds while packets are decoded");
+        warn!(
+            bytes = held,
+            asked = RECEIVE_BUFFER,
+            "the system caps what the TZSP listener holds while packets are decoded"
+        );
     } else {
         debug!(bytes = held, "the TZSP listener holds traffic while packets are decoded");
     }
@@ -176,7 +181,9 @@ impl<'a> Frame<'a> {
         }
 
         // A frame ends where its packet data ends, so nothing is left over either way
-        Ok((&[], Self { packet_data: (command & NO_PACKET_DATA == 0).then_some(input) }))
+        Ok((&[], Self {
+            packet_data: (command & NO_PACKET_DATA == 0).then_some(input),
+        }))
     }
 
     pub fn from_bytes(pkt: &'a [u8]) -> Result<Self, BoxError> {

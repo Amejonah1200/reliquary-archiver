@@ -30,7 +30,9 @@ use crate::accounts::{Captured, SharedManager};
 #[cfg(feature = "art")]
 use crate::warps::art::{ArtCache, BannerArt, Layer, LayerArt, Manifest, Surface};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
-use crate::warps::service::{PullJson, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls, json_from_pulls, summary};
+use crate::warps::service::{
+    PullJson, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls, json_from_pulls, summary,
+};
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -77,7 +79,10 @@ impl WebSocketServerState {
         let manager = self.manager.clone();
         let scan = tokio::task::spawn_blocking(move || {
             let manager = manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let export = manager.account_exporter(uid).filter(|exporter| exporter.is_initialized()).and_then(|exporter| exporter.export())?;
+            let export = manager
+                .account_exporter(uid)
+                .filter(|exporter| exporter.is_initialized())
+                .and_then(|exporter| exporter.export())?;
             Some(serde_json::to_string(&OptimizerEvent::InitialScan(&export)))
         })
         .await?;
@@ -412,7 +417,10 @@ struct PullQuery {
 fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Option<Vec<PullJson>> {
     let since = match query.since.as_deref() {
         Some(text) => {
-            let time = text.parse::<Timestamp>().ok().or_else(|| Timestamp::from_second(text.parse().ok()?).ok())?;
+            let time = text
+                .parse::<Timestamp>()
+                .ok()
+                .or_else(|| Timestamp::from_second(text.parse().ok()?).ok())?;
             // The records' times are written the same way, so they compare in order as strings
             Some(time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
         }
@@ -456,7 +464,11 @@ async fn pulls_json_handler(
         Some(records) => Json(records).into_response(),
         None => {
             let since = query.since.as_deref().unwrap_or_default();
-            (StatusCode::BAD_REQUEST, format!("'{since}' isn't a time, as RFC 3339 or Unix seconds")).into_response()
+            (
+                StatusCode::BAD_REQUEST,
+                format!("'{since}' isn't a time, as RFC 3339 or Unix seconds"),
+            )
+                .into_response()
         }
     }
 }
@@ -547,9 +559,18 @@ async fn banner_art_handler(Path(id): Path<u32>, Extension(state): Extension<Arc
         .layers
         .iter()
         .cloned()
-        .map(|layer| LayerArtJson { url: format!("/info/banners/{id}/art/{}", layer.layer.name()), layer })
+        .map(|layer| LayerArtJson {
+            url: format!("/info/banners/{id}/art/{}", layer.layer.name()),
+            layer,
+        })
         .collect();
-    Json(BannerArtJson { art_item, build: manifest.build().to_string(), layers, surface: banner.surface }).into_response()
+    Json(BannerArtJson {
+        art_item,
+        build: manifest.build().to_string(),
+        layers,
+        surface: banner.surface,
+    })
+    .into_response()
 }
 
 /// One layer of a banner's art, exactly as hsr-warp-art has it: the file's own bytes, under its
@@ -612,7 +633,11 @@ async fn item_icon_handler(Path(item): Path<u32>) -> axum::response::Response {
 /// hsr-warp-art's files are all JPEG XL
 #[cfg(feature = "art")]
 fn art_response(manifest: &Manifest, file: &str, bytes: Vec<u8>) -> axum::response::Response {
-    let content_type = if file.ends_with(".jxl") { "image/jxl" } else { "application/octet-stream" };
+    let content_type = if file.ends_with(".jxl") {
+        "image/jxl"
+    } else {
+        "application/octet-stream"
+    };
     let etag = HeaderValue::from_str(&format!("\"{}\"", manifest.version(file))).expect("a version is hex or a build");
     Response::builder()
         .header(header::ETAG, etag)
@@ -805,14 +830,23 @@ mod tests {
         assert_eq!(narrowed(records.clone(), &query(None, None, None, None)).unwrap().len(), 4);
         // One warp type
         let kept = narrowed(records.clone(), &query(Some(11), None, None, None)).unwrap();
-        assert_eq!(times(kept), ["2023-11-14T22:13:20Z", "2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
+        assert_eq!(times(kept), [
+            "2023-11-14T22:13:20Z",
+            "2023-11-14T22:15:20Z",
+            "2023-11-14T22:16:20Z"
+        ]);
         // One banner
         let kept = narrowed(records.clone(), &query(None, Some(2142), None, None)).unwrap();
         assert_eq!(times(kept), ["2023-11-14T22:13:20Z", "2023-11-14T22:15:20Z"]);
         // From a time on, as RFC 3339 or as Unix seconds
         let kept = narrowed(records.clone(), &query(None, None, Some("2023-11-14T22:15:20Z".into()), None)).unwrap();
         assert_eq!(times(kept), ["2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
-        assert_eq!(narrowed(records.clone(), &query(None, None, Some("1700000000".into()), None)).unwrap().len(), 4);
+        assert_eq!(
+            narrowed(records.clone(), &query(None, None, Some("1700000000".into()), None))
+                .unwrap()
+                .len(),
+            4
+        );
         // The newest few
         let kept = narrowed(records.clone(), &query(None, None, None, Some(2))).unwrap();
         assert_eq!(times(kept), ["2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
@@ -823,10 +857,11 @@ mod tests {
     #[cfg(feature = "art")]
     #[tokio::test]
     async fn a_banners_art_is_found_by_the_item_its_history_points_at() {
-        use crate::warps::art::Source;
-        use crate::warps::store::Store;
         use reliquary_archiver::export::database::get_database;
         use reliquary_archiver::export::gacha::Banner;
+
+        use crate::warps::art::Source;
+        use crate::warps::store::Store;
 
         // A 5 star the baked game data rates, wherever this build's data holds it
         let five = (1001..2000).find(|id| get_database().warp_item_rarity(*id) == Some(5)).unwrap();

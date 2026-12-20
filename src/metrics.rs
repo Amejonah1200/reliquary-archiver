@@ -14,8 +14,9 @@
 //! ([`preloaded`]), so the exposition says where an account last stood rather than nothing until it
 //! logs in again.
 
-use crate::export::fribbels::{ExportState, Material};
 use tracing::debug;
+
+use crate::export::fribbels::{ExportState, Material};
 
 /// What every counter and gauge is called, all prefixed so they don't collide with the metrics of
 /// whatever else reports into the same registry.
@@ -77,13 +78,22 @@ pub fn render() -> String {
 fn describe() {
     metrics::describe_counter!(names::PACKETS_TOTAL, "Packets read from the capture source.");
     metrics::describe_counter!(names::PACKET_BYTES_TOTAL, "Bytes read from the capture source.");
-    metrics::describe_counter!(names::MESSAGES_TOTAL, "Game messages the exporters got, counted once however many sources saw the same one.");
+    metrics::describe_counter!(
+        names::MESSAGES_TOTAL,
+        "Game messages the exporters got, counted once however many sources saw the same one."
+    );
     metrics::describe_counter!(names::DECODE_ERRORS_TOTAL, "Packets or commands that could not be decoded.");
-    metrics::describe_counter!(names::DECRYPTION_KEY_MISSING_TOTAL, "Traffic that could not be decrypted, which means the game version isn't supported yet.");
+    metrics::describe_counter!(
+        names::DECRYPTION_KEY_MISSING_TOTAL,
+        "Traffic that could not be decrypted, which means the game version isn't supported yet."
+    );
     metrics::describe_counter!(names::CONNECTIONS_TOTAL, "Game connections the capture recognized.");
     metrics::describe_gauge!(names::CONNECTION_OPEN, "Whether a game connection is open right now.");
     metrics::describe_counter!(names::LOGINS_TOTAL, "Logins the capture read to the end.");
-    metrics::describe_counter!(names::STALLS_TOTAL, "Times game traffic kept arriving while nothing decoded from it.");
+    metrics::describe_counter!(
+        names::STALLS_TOTAL,
+        "Times game traffic kept arriving while nothing decoded from it."
+    );
     metrics::describe_gauge!(names::STALLED, "Whether game traffic keeps arriving while nothing decodes from it.");
     metrics::describe_gauge!(names::WEBSOCKET_CLIENTS, "Clients connected to the WebSocket server.");
 
@@ -92,15 +102,24 @@ fn describe() {
     metrics::describe_gauge!(names::CURRENCY_BALANCE, "What an account holds of a currency.");
     metrics::describe_counter!(names::CURRENCY_MOVES_TOTAL, "Currency an account gained or spent.");
     metrics::describe_gauge!(names::HOLDINGS, "How many of a kind of item an account holds.");
-    metrics::describe_gauge!(names::MATERIAL_COUNT, "How many of a material the account holds, one line per stack in its bag.");
+    metrics::describe_gauge!(
+        names::MATERIAL_COUNT,
+        "How many of a material the account holds, one line per stack in its bag."
+    );
     metrics::describe_counter!(names::ITEM_CHANGES_TOTAL, "Items an account gained, changed or lost.");
     metrics::describe_gauge!(names::PULLS_KEPT, "Pulls kept for an account in the warp database.");
     metrics::describe_counter!(names::PULLS_RECORDED_TOTAL, "Pulls the capture kept in the warp database.");
-    metrics::describe_counter!(names::PULLS_ADDED_TOTAL, "Pulls the warp database learned from history, Star Rail Station or a CSV.");
+    metrics::describe_counter!(
+        names::PULLS_ADDED_TOTAL,
+        "Pulls the warp database learned from history, Star Rail Station or a CSV."
+    );
     metrics::describe_counter!(names::PULLS_CONFIRMED_TOTAL, "Live pulls a source confirmed and gave an id for.");
     metrics::describe_counter!(names::PULLS_DROPPED_TOTAL, "Live pulls no history recognized, dropped.");
     metrics::describe_counter!(names::PULLS_EXPORTED_TOTAL, "Pulls written to a CSV file.");
-    metrics::describe_counter!(names::PULLS_DOWNLOADED_TOTAL, "Pulls sent to whoever asked the web server for them.");
+    metrics::describe_counter!(
+        names::PULLS_DOWNLOADED_TOTAL,
+        "Pulls sent to whoever asked the web server for them."
+    );
 }
 
 /// A packet read from the capture source, whether or not it held game traffic.
@@ -170,7 +189,7 @@ pub fn pulled_item(uid: Option<u32>, gacha_id: u32, item_id: u32, rarity: Option
         "item_id" => item_id.to_string(),
         "rarity" => rarity.map(|rarity| rarity.to_string()).unwrap_or_else(|| UNKNOWN_RARITY.to_string())
     )
-        .increment(1);
+    .increment(1);
 }
 
 /// The account's balance of `currency` is now `num`. `delta` is what moved it, counted as gained or
@@ -180,7 +199,8 @@ pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Optio
     metrics::gauge!(names::CURRENCY_BALANCE, "uid" => account(uid), "currency" => currency).set(num as f64);
     if let Some(delta) = delta {
         let direction = if delta < 0 { "spent" } else { "gained" };
-        metrics::counter!(names::CURRENCY_MOVES_TOTAL, "uid" => account(uid), "currency" => currency, "direction" => direction).increment(delta.unsigned_abs());
+        metrics::counter!(names::CURRENCY_MOVES_TOTAL, "uid" => account(uid), "currency" => currency, "direction" => direction)
+            .increment(delta.unsigned_abs());
     }
 }
 
@@ -207,7 +227,7 @@ pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
             "id" => material.id.to_string(),
             "name" => material.name.clone()
         )
-            .set(material.count as f64);
+        .set(material.count as f64);
     }
 }
 
@@ -331,15 +351,27 @@ mod tests {
     #[test]
     fn the_whole_bag_is_counted_from_the_packet_that_first_shows_it() {
         let report = counted(|| {
-            material_inventory(
-                Some(602857786),
-                &[
-                    Material { id: 1106, name: "Relic Remains".into(), count: 1_240, expire_time: None },
-                    Material { id: 1202, name: "Destroyed Ruin".into(), count: 0, expire_time: None },
-                    // The bag carries the account's money among its stacks
-                    Material { id: 2, name: "Credit".into(), count: 30_000, expire_time: None },
-                ],
-            );
+            material_inventory(Some(602857786), &[
+                Material {
+                    id: 1106,
+                    name: "Relic Remains".into(),
+                    count: 1_240,
+                    expire_time: None,
+                },
+                Material {
+                    id: 1202,
+                    name: "Destroyed Ruin".into(),
+                    count: 0,
+                    expire_time: None,
+                },
+                // The bag carries the account's money among its stacks
+                Material {
+                    id: 2,
+                    name: "Credit".into(),
+                    count: 30_000,
+                    expire_time: None,
+                },
+            ]);
         });
         assert!(report.contains("reliquary_material_count{id=\"1106\",name=\"Relic Remains\",uid=\"602857786\"} 1240"));
         // A stack the account has none of is still part of its inventory
@@ -348,16 +380,31 @@ mod tests {
         assert!(!report.contains("reliquary_material_count{name=\"Credit\""));
         // Nothing knows the account yet, so its bag isn't left uncounted
         assert!(
-            counted(|| material_inventory(None, &[Material { id: 1106, name: "Relic Remains".into(), count: 4, expire_time: None }]))
-                .contains("reliquary_material_count{id=\"1106\",name=\"Relic Remains\",uid=\"unknown\"} 4")
+            counted(|| material_inventory(None, &[Material {
+                id: 1106,
+                name: "Relic Remains".into(),
+                count: 4,
+                expire_time: None
+            }]))
+            .contains("reliquary_material_count{id=\"1106\",name=\"Relic Remains\",uid=\"unknown\"} 4")
         );
     }
 
     #[test]
     fn a_moved_stack_is_counted_at_the_number_it_now_holds() {
         let report = counted(|| {
-            material_inventory(Some(602857786), &[Material { id: 1106, name: "Relic Remains".into(), count: 1_240, expire_time: None }]);
-            material_inventory(Some(602857786), &[Material { id: 1106, name: "Relic Remains".into(), count: 1_140, expire_time: None }]);
+            material_inventory(Some(602857786), &[Material {
+                id: 1106,
+                name: "Relic Remains".into(),
+                count: 1_240,
+                expire_time: None,
+            }]);
+            material_inventory(Some(602857786), &[Material {
+                id: 1106,
+                name: "Relic Remains".into(),
+                count: 1_140,
+                expire_time: None,
+            }]);
         });
         // The gauge says where the stack stands, so the earlier number isn't kept alongside it
         assert!(report.contains("reliquary_material_count{id=\"1106\",name=\"Relic Remains\",uid=\"602857786\"} 1140"));
@@ -367,7 +414,10 @@ mod tests {
     #[test]
     fn what_the_last_run_kept_is_counted_before_anything_is_captured() {
         let saved = ExportState {
-            funds: Some(GachaFunds { stellar_jade: 1_200, oneric_shards: 30 }),
+            funds: Some(GachaFunds {
+                stellar_jade: 1_200,
+                oneric_shards: 30,
+            }),
             credit: Some(30_000),
             relics: Some(7),
             light_cones: Some(2),
@@ -389,7 +439,12 @@ mod tests {
         assert!(!report.contains("reliquary_currency_moves_total"));
 
         // What was never said isn't counted as nothing held
-        let partial = counted(|| preloaded(602857786, &ExportState { relics: Some(3), ..Default::default() }));
+        let partial = counted(|| {
+            preloaded(602857786, &ExportState {
+                relics: Some(3),
+                ..Default::default()
+            })
+        });
         assert!(partial.contains("reliquary_holdings{kind=\"relics\",uid=\"602857786\"} 3"));
         assert!(!partial.contains("reliquary_currency_balance"));
     }

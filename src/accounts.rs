@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use reliquary::network::command::GameCommand;
 use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerExporter};
@@ -145,7 +144,11 @@ mod tests {
             ..Default::default()
         };
         let captured = manager.read_command(1, command(command_id::PlayerGetTokenScRsp, &token));
-        assert!(matches!(captured.as_slice(), [Captured { uid: 602857786, event: CaptureEvent::LoggedIn, live: false }]));
+        assert!(matches!(captured.as_slice(), [Captured {
+            uid: 602857786,
+            event: CaptureEvent::LoggedIn,
+            live: false
+        }]));
         assert!(manager.account_exporter(602857786).is_some());
 
         // The same account on another connection leaves the old one behind

@@ -6,11 +6,13 @@
 //! profile is, but pull ids end in the last two digits of their account's uid, which tells them
 //! apart in most cases.
 
-use super::stats::{Correction, Place, RateUps};
-use super::{Pool, Pull, Sources};
+use std::collections::{HashMap, HashSet};
+
 use futures::{AsyncRead, AsyncReadExt};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+
+use super::stats::{Correction, Place, RateUps};
+use super::{Pool, Pull, Sources};
 
 /// A Star Rail Station profile and its pulls
 #[derive(Clone, Debug)]
@@ -203,10 +205,11 @@ fn to_pull(item: &Value, pool: Pool) -> Option<(Pull, i64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use futures::executor::block_on;
     use tokio::fs::File;
     use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    use super::*;
 
     #[test]
     fn pulls_typed_in_become_the_pity_of_the_pull_after_them() {
@@ -298,7 +301,9 @@ mod agreement {
             let Some(theirs) = store["types"].get(t.to_string()) else {
                 continue;
             };
-            let ours = pool_stats(pool, &refs, &profile.rate_ups, &Default::default(), true, |item| get_database().warp_item_rarity(item));
+            let ours = pool_stats(pool, &refs, &profile.rate_ups, &Default::default(), true, |item| {
+                get_database().warp_item_rarity(item)
+            });
             println!(
                 "{pool:?}: pity5 {} vs {}, pity4 {} vs {}, guarantee5 {:?} vs {}",
                 ours.pity5, theirs["pity5"], ours.pity4, theirs["pity4"], ours.guarantee5, theirs["guarantee5"]

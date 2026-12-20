@@ -25,14 +25,14 @@ use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::compat::TokioAsyncReadCompatExt;
-use tracing::{debug, error, info, warn, Level};
+use tracing::{Level, debug, error, info, warn};
 
 use super::api::{self, ApiError, Client, HistoryKey};
 pub use super::notice::Notice;
 use super::reconcile::{LiveKey, group_live, group_requests};
 use super::srs::{self, Profile};
 use super::stats::{Correction, Corrections, Outcome, Place, PoolStats, RecentPull, pool_stats, recorded_outcomes};
-use super::store::{AccountState, HeldAccount, KeyOrigin, StoredBanner, Store, StoredKey};
+use super::store::{AccountState, HeldAccount, KeyOrigin, Store, StoredBanner, StoredKey};
 use super::{Pool, Pull, Sources, csv, hour_of, shift};
 use crate::accounts::Captured;
 
@@ -118,7 +118,7 @@ pub enum Update {
     Busy {
         job: Job,
         what: Option<String>,
-        level: Level
+        level: Level,
     },
     Notice(Notice),
     /// Warps were imported into the account, after its [`Update::Summary`]
@@ -462,7 +462,12 @@ impl Worker {
         match command {
             Command::Capture(Captured { uid, event, .. }) => match event {
                 CaptureEvent::Pulled(request) => {
-                    debug!(uid, gacha_id = request.gacha_id, items = request.items.len(), "the warp service was told of a pull");
+                    debug!(
+                        uid,
+                        gacha_id = request.gacha_id,
+                        items = request.items.len(),
+                        "the warp service was told of a pull"
+                    );
                     let (res, total) = {
                         let mut write_guard = self.store.lock().await;
                         let res = write_guard.record_live(uid, &request);
@@ -497,7 +502,11 @@ impl Worker {
                 // The export is kept as it arrives, and what a later change says updates what the
                 // account stands as, so a saved account is known even after a restart
                 CaptureEvent::Initialized(export) => {
-                    debug!(uid, materials = export.materials.len(), "the warp service was told the account's export is complete");
+                    debug!(
+                        uid,
+                        materials = export.materials.len(),
+                        "the warp service was told the account's export is complete"
+                    );
                     if let Err(e) = self.store.lock().await.save_export(uid, &export, Timestamp::now()) {
                         warn!(%e, uid, "couldn't keep the account's export");
                     }
@@ -944,7 +953,11 @@ impl Worker {
     }
 
     fn busy(&self, what: Option<String>, level: Level) {
-        (self.report)(Update::Busy { job: self.job, what, level });
+        (self.report)(Update::Busy {
+            job: self.job,
+            what,
+            level,
+        });
     }
 
     fn notice(&self, notice: Notice) {
@@ -1034,7 +1047,11 @@ pub fn json_from_pulls(store: &Store, uid: u32, pulls: &mut [Pull]) -> Vec<PullJ
         Default::default()
     });
     let outcomes = recorded_outcomes(pulls, &rate_ups, &corrections, complete, |item| db.warp_item_rarity(item));
-    pulls.iter().zip(&outcomes).map(|(pull, outcome)| PullJson::from(pull, outcome, |item| db.warp_item_name(item))).collect()
+    pulls
+        .iter()
+        .zip(&outcomes)
+        .map(|(pull, outcome)| PullJson::from(pull, outcome, |item| db.warp_item_name(item)))
+        .collect()
 }
 
 /// An item a banner features or gives, as `/info/banners` serves it: its id, and the name and
@@ -1080,7 +1097,11 @@ pub fn banners_json(store: &Store) -> rusqlite::Result<Vec<BannerJson>> {
 
 /// The banner `gacha_id`, when the database knows it and it belongs to a warp this version knows
 pub fn banner_json(store: &Store, gacha_id: u32) -> rusqlite::Result<Option<BannerJson>> {
-    Ok(store.banners()?.into_iter().find(|banner| banner.gacha_id == gacha_id).and_then(banner_json_of))
+    Ok(store
+        .banners()?
+        .into_iter()
+        .find(|banner| banner.gacha_id == gacha_id)
+        .and_then(banner_json_of))
 }
 
 fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
@@ -1240,7 +1261,11 @@ async fn fetch(key: HistoryKey, pools: &[Pool], known: &HashSet<i64>, progress: 
     };
     let busy = |what: Option<String>| {
         if let Some((report, job)) = &progress {
-            report(Update::Busy { job: *job, what, level: Level::INFO });
+            report(Update::Busy {
+                job: *job,
+                what,
+                level: Level::INFO,
+            });
         }
     };
     let mut fetched: Vec<Pull> = Vec::new();
@@ -1458,9 +1483,21 @@ mod tests {
         };
 
         // The character warp's running half, and every collaboration, with no end
-        assert_eq!(shown(1_793_000_000), [(2141, true), (5001, false), (5002, false), (5003, false), (5004, false)]);
+        assert_eq!(shown(1_793_000_000), [
+            (2141, true),
+            (5001, false),
+            (5002, false),
+            (5003, false),
+            (5004, false)
+        ]);
         // Past every end: the character warp's last half, ended, and the collaborations still
-        assert_eq!(shown(rerun_end + 1), [(2141, true), (5001, false), (5002, false), (5003, false), (5004, false)]);
+        assert_eq!(shown(rerun_end + 1), [
+            (2141, true),
+            (5001, false),
+            (5002, false),
+            (5003, false),
+            (5004, false)
+        ]);
     }
 
     #[test]
@@ -1767,16 +1804,29 @@ mod tests {
             sources: Sources::API,
             row: None,
         };
-        store.merge_history(UID, &[pull(UID, 1700000000000000067, 1000)], Sources::API).unwrap();
-        // Another account with a newer pull, and one only a key makes known
-        store.merge_history(UID + 1, &[pull(UID + 1, 1700000000000000068, 2000)], Sources::API).unwrap();
         store
-            .set_authkey(UID + 2, &HistoryKey::for_account(UID + 2, "secret".into()), KeyOrigin::Link, crate::warps::from_second(3000))
+            .merge_history(UID, &[pull(UID, 1700000000000000067, 1000)], Sources::API)
+            .unwrap();
+        // Another account with a newer pull, and one only a key makes known
+        store
+            .merge_history(UID + 1, &[pull(UID + 1, 1700000000000000068, 2000)], Sources::API)
+            .unwrap();
+        store
+            .set_authkey(
+                UID + 2,
+                &HistoryKey::for_account(UID + 2, "secret".into()),
+                KeyOrigin::Link,
+                crate::warps::from_second(3000),
+            )
             .unwrap();
 
         let accounts = accounts_json(&store).unwrap();
         // Those with pulls first, the newest pull's first; the key-known account last
-        assert_eq!(accounts.iter().map(|account| account.uid).collect::<Vec<_>>(), vec![UID + 1, UID, UID + 2]);
+        assert_eq!(accounts.iter().map(|account| account.uid).collect::<Vec<_>>(), vec![
+            UID + 1,
+            UID,
+            UID + 2
+        ]);
         assert_eq!(
             (accounts[0].pulls, accounts[0].newest_pull, accounts[0].last_seen),
             (1, Some(crate::warps::from_second(2000)), Some(crate::warps::from_second(2000)))
@@ -1809,29 +1859,50 @@ mod tests {
             row: None,
         };
         store
-            .merge_history(UID, &[pull(1001, 1700000000000000067, 1000), pull(2142, 1700000000000000167, 1001)], Sources::API)
+            .merge_history(
+                UID,
+                &[pull(1001, 1700000000000000067, 1000), pull(2142, 1700000000000000167, 1001)],
+                Sources::API,
+            )
             .unwrap();
         store
-            .set_account_info(UID, &fribbels::AccountInfo { nickname: "Trailblazer".into(), level: 60, world_level: 6 })
+            .set_account_info(UID, &fribbels::AccountInfo {
+                nickname: "Trailblazer".into(),
+                level: 60,
+                world_level: 6,
+            })
             .unwrap();
         store.set_synced(UID, crate::warps::from_second(2000), None).unwrap();
         store.set_request_counter(UID, 42).unwrap();
         store
-            .set_currency(UID, fribbels::GachaFunds { stellar_jade: 100, oneric_shards: 5 }, crate::warps::from_second(1500))
+            .set_currency(
+                UID,
+                fribbels::GachaFunds {
+                    stellar_jade: 100,
+                    oneric_shards: 5,
+                },
+                crate::warps::from_second(1500),
+            )
             .unwrap();
 
         let detail = account_json(&store, UID).unwrap().unwrap();
         assert_eq!(detail.pulls, 2);
         assert_eq!(detail.newest_pull, Some(crate::warps::from_second(1001)));
         // The pools in the window's order, those it has any of
-        assert_eq!(
-            detail.pools.iter().map(|p| (p.gacha_type, p.pool, p.pulls)).collect::<Vec<_>>(),
-            [(11, "Character", 1), (1, "Stellar Warp", 1)]
-        );
+        assert_eq!(detail.pools.iter().map(|p| (p.gacha_type, p.pool, p.pulls)).collect::<Vec<_>>(), [
+            (11, "Character", 1),
+            (1, "Stellar Warp", 1)
+        ]);
         assert_eq!(detail.nickname.as_deref(), Some("Trailblazer"));
         assert_eq!((detail.level, detail.world_level), (Some(60), Some(6)));
         // Nothing of an export has been saved, only a balance moved after one
-        assert_eq!(detail.funds, Some(fribbels::GachaFunds { stellar_jade: 100, oneric_shards: 5 }));
+        assert_eq!(
+            detail.funds,
+            Some(fribbels::GachaFunds {
+                stellar_jade: 100,
+                oneric_shards: 5
+            })
+        );
         assert_eq!(detail.last_export, Some(crate::warps::from_second(1500)));
         assert_eq!((detail.trailblazer, detail.credit), (None, None));
         // How its history stands

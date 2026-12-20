@@ -213,7 +213,12 @@ impl BannerArt {
     /// A banner's entry in the manifest. Nothing is dropped, as the proxy passes through what
     /// the manifest has and a client decides what's worth drawing
     fn parse(entry: &Value) -> Option<BannerArt> {
-        let layers: Vec<LayerArt> = entry["layers"].as_array().into_iter().flatten().filter_map(LayerArt::parse).collect();
+        let layers: Vec<LayerArt> = entry["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(LayerArt::parse)
+            .collect();
         let surface = Surface::parse(entry);
         (!layers.is_empty() || surface.is_some()).then_some(BannerArt { layers, surface })
     }
@@ -267,7 +272,10 @@ impl Paint {
     fn parse(v: &Value) -> Option<Paint> {
         let stops = v["gradient"]["colors"].as_array();
         match stops.map(|s| s.iter().map(color).collect::<Option<Vec<_>>>()) {
-            Some(Some(stops)) if stops.len() == 2 => Some(Paint { start: stops[0], end: stops[1] }),
+            Some(Some(stops)) if stops.len() == 2 => Some(Paint {
+                start: stops[0],
+                end: stops[1],
+            }),
             _ => color(&v["color"]).map(|c| Paint { start: c, end: c }),
         }
     }
@@ -321,7 +329,12 @@ impl Manifest {
             .flatten()
             .filter_map(|(file, about)| Some((file.clone(), string(&about["sha256"])?)))
             .collect();
-        Some(Manifest { build, banners, items, hashes })
+        Some(Manifest {
+            build,
+            banners,
+            items,
+            hashes,
+        })
     }
 
     /// The game build the art is from
@@ -468,7 +481,11 @@ impl ArtCache {
         // One download at a time per file, however many requests ask for it at once
         let lock = {
             let mut state = self.state.lock().await;
-            state.locks.entry(file.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+            state
+                .locks
+                .entry(file.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
         };
         let _held = lock.lock().await;
         // The download this waited on may have kept the file already
@@ -543,13 +560,17 @@ fn string(v: &Value) -> Option<String> {
 
 /// The entries of a JSON object keyed by id, skipping keys that aren't one
 fn by_id(v: &Value) -> impl Iterator<Item = (u32, &Value)> {
-    v.as_object().into_iter().flatten().filter_map(|(id, entry)| Some((id.parse().ok()?, entry)))
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, entry)| Some((id.parse().ok()?, entry)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
 
     /// A slice of a real manifest: a character banner with a panel and weights, a light cone
     /// banner whose panel is the frame's motif alone, an item's icon, and the files' hashes
@@ -673,7 +694,11 @@ mod tests {
     fn a_banners_surface_is_its_panel_or_the_frames_motif_alone() {
         let manifest = manifest();
         let character = manifest.banner(1006).expect("the fixture has the banner");
-        let fill = character.surface.as_ref().and_then(|s| s.fill.as_ref()).expect("the panel has a fill");
+        let fill = character
+            .surface
+            .as_ref()
+            .and_then(|s| s.fill.as_ref())
+            .expect("the panel has a fill");
         // A color's two ends are the color itself
         assert_eq!(fill.start, [0.2925, 0.149, 0.2925, 1.0]);
         assert_eq!(fill.end, fill.start);
@@ -704,7 +729,10 @@ mod tests {
 
     #[test]
     fn cache_names_stay_within_the_cache_folder() {
-        assert_eq!(cache_name("characters/1006/avatar.jxl", "27b5bd6d84fd33ba"), "warp-27b5bd6d84fd33ba-characters-1006-avatar.jxl");
+        assert_eq!(
+            cache_name("characters/1006/avatar.jxl", "27b5bd6d84fd33ba"),
+            "warp-27b5bd6d84fd33ba-characters-1006-avatar.jxl"
+        );
         // Nothing from a file's name reaches outside the cache folder: every separator becomes a
         // dash, so no name can climb out of it, and the only dot is the one before the extension
         let name = cache_name("../../etc/passwd", "v1");
@@ -743,7 +771,10 @@ mod tests {
 
         let manifest = art.manifest().await.expect("the folder has the manifest");
         assert_eq!(manifest.build(), "20261029-0524");
-        let bytes = art.file(&manifest, "characters/1006/avatar.jxl").await.expect("the folder has the file");
+        let bytes = art
+            .file(&manifest, "characters/1006/avatar.jxl")
+            .await
+            .expect("the folder has the file");
         assert_eq!(bytes, b"the file's own bytes");
         // Both are kept under the cache folder: the manifest by its own name, the file by its
         // version, exactly as it came
