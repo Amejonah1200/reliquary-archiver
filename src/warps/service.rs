@@ -17,7 +17,7 @@ use futures::io::Cursor;
 use futures::{AsyncWrite, AsyncWriteExt};
 use jiff::{SignedDuration, Timestamp};
 use reliquary_archiver::export::database::get_database;
-use reliquary_archiver::export::fribbels::CaptureEvent;
+use reliquary_archiver::export::fribbels::{CaptureEvent, GachaFunds};
 use reliquary_archiver::export::tracking;
 #[cfg(feature = "metrics")]
 use reliquary_archiver::metrics;
@@ -32,7 +32,7 @@ pub use super::notice::Notice;
 use super::reconcile::{LiveKey, group_live, group_requests};
 use super::srs::{self, Profile};
 use super::stats::{Correction, Corrections, Outcome, Place, PoolStats, RecentPull, pool_stats, recorded_outcomes};
-use super::store::{AccountState, KeyOrigin, StoredBanner, Store, StoredKey};
+use super::store::{AccountState, HeldAccount, KeyOrigin, StoredBanner, Store, StoredKey};
 use super::{Pool, Pull, Sources, csv, hour_of, shift};
 use crate::accounts::Captured;
 
@@ -1111,6 +1111,126 @@ fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
     })
 }
 
+/// An account as `GET /accounts` serves it: which account the archiver holds, how much of its
+/// history it has, and how fresh it is
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AccountJson {
+    pub uid: u32,
+    /// How many pulls the archiver holds for the account
+    pub pulls: usize,
+    /// When its newest pull was made; null for an account with no pulls
+    pub newest_pull: Option<Timestamp>,
+    /// The newest time anything was received of the account — a pull, a sync, a saved export, a
+    /// key; null when nothing records it
+    pub last_seen: Option<Timestamp>,
+}
+
+/// The accounts as `GET /accounts` serves them: every account the database holds anything of,
+/// those with pulls first by their newest pull, then the rest by when anything was last received
+/// of them, so a client can default to the first
+pub fn accounts_json(store: &Store) -> rusqlite::Result<Vec<AccountJson>> {
+    let mut held: Vec<HeldAccount> = store.held_accounts()?;
+    held.sort_by(|a, b| {
+        b.newest_pull
+            .cmp(&a.newest_pull)
+            .then_with(|| b.last_seen().cmp(&a.last_seen()))
+            .then_with(|| a.uid.cmp(&b.uid))
+    });
+    Ok(held
+        .into_iter()
+        .map(|held| AccountJson {
+            uid: held.uid,
+            pulls: held.pulls,
+            newest_pull: held.newest_pull,
+            last_seen: held.last_seen(),
+        })
+        .collect())
+}
+
+/// How many of an account's pulls one warp type holds, as `GET /accounts/{uid}` serves it
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PoolPullsJson {
+    /// The game's warp type number, as the history numbers it
+    pub gacha_type: u32,
+    pub pool: &'static str,
+    pub pulls: usize,
+}
+
+/// An account as `GET /accounts/{uid}` serves it: how its warps stand, who plays it and what it
+/// holds, and how its history last fared. The history itself, its stats and its whole export are
+/// at `/pulls`, `/summary` and `/export`
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AccountDetailJson {
+    pub uid: u32,
+    /// How many pulls the archiver holds
+    pub pulls: usize,
+    /// When its newest pull was made; null with none
+    pub newest_pull: Option<Timestamp>,
+    /// How its pulls divide between the warp types, those it has any of, in the window's order
+    pub pools: Vec<PoolPullsJson>,
+    // Who plays it, as its login says; null until a login has been seen
+    pub nickname: Option<String>,
+    pub level: Option<u32>,
+    pub world_level: Option<u32>,
+    /// The path it plays, as its export says
+    pub trailblazer: Option<String>,
+    /// What it holds of warp currency, as its last export or balance change says
+    pub funds: Option<GachaFunds>,
+    /// Credits, the money the export keeps among its materials
+    pub credit: Option<u32>,
+    /// When its export was last saved
+    pub last_export: Option<Timestamp>,
+    // How its history stands
+    /// The newest warp request counter seen of it
+    pub request_counter: Option<u32>,
+    /// When its history was last synced
+    pub last_sync: Option<Timestamp>,
+    /// Why the last sync failed, when it did
+    pub last_error: Option<String>,
+}
+
+/// The account `uid` as `GET /accounts/{uid}` serves it, or `None` when the database holds
+/// nothing of it
+pub fn account_json(store: &Store, uid: u32) -> rusqlite::Result<Option<AccountDetailJson>> {
+    if !store.accounts()?.contains(&uid) {
+        return Ok(None);
+    }
+    let pulls = store.pulls(uid)?;
+    let mut counts: HashMap<Pool, usize> = Default::default();
+    for pull in &pulls {
+        *counts.entry(pull.pool).or_default() += 1;
+    }
+    let pools: Vec<PoolPullsJson> = Pool::ALL
+        .iter()
+        .filter_map(|&pool| {
+            let pulls = counts.get(&pool)?;
+            Some(PoolPullsJson {
+                gacha_type: pool.gacha_type(),
+                pool: pool.label(),
+                pulls: *pulls,
+            })
+        })
+        .collect();
+    let state = store.export_state(uid)?.unwrap_or_default();
+    let account = store.account(uid)?;
+    Ok(Some(AccountDetailJson {
+        uid,
+        pulls: pulls.len(),
+        newest_pull: pulls.iter().map(|pull| pull.time).max(),
+        pools,
+        nickname: state.nickname,
+        level: state.level,
+        world_level: state.world_level,
+        trailblazer: state.trailblazer,
+        funds: state.funds,
+        credit: state.credit,
+        last_export: state.last_export,
+        request_counter: account.request_counter,
+        last_sync: account.last_sync,
+        last_error: account.last_error,
+    }))
+}
+
 /// Fetches the pools' new pulls, up to the first pool that fails, and why it failed. `progress`
 /// is who to tell how far it got, as the busy state of which job, if anyone
 async fn fetch(key: HistoryKey, pools: &[Pool], known: &HashSet<i64>, progress: Option<(Report, Job)>) -> (Vec<Pull>, Option<ApiError>) {
@@ -1628,6 +1748,99 @@ mod tests {
         // Nothing is known of the banner's rate ups, so there's no outcome
         assert_eq!(json["result"], serde_json::Value::Null);
         assert_eq!(json["request_no"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_accounts_list_serves_who_has_history_and_how_fresh() {
+        const UID: u32 = 801234567;
+        let mut store = Store::open_in_memory().unwrap();
+        let pull = |uid: u32, id: i64, time: i64| Pull {
+            id: Some(id),
+            uid,
+            pool: Pool::Standard,
+            gacha_id: 1001,
+            item_id: 20000,
+            rarity: 3,
+            time: crate::warps::from_second(time),
+            request_no: None,
+            batch_index: 0,
+            sources: Sources::API,
+            row: None,
+        };
+        store.merge_history(UID, &[pull(UID, 1700000000000000067, 1000)], Sources::API).unwrap();
+        // Another account with a newer pull, and one only a key makes known
+        store.merge_history(UID + 1, &[pull(UID + 1, 1700000000000000068, 2000)], Sources::API).unwrap();
+        store
+            .set_authkey(UID + 2, &HistoryKey::for_account(UID + 2, "secret".into()), KeyOrigin::Link, crate::warps::from_second(3000))
+            .unwrap();
+
+        let accounts = accounts_json(&store).unwrap();
+        // Those with pulls first, the newest pull's first; the key-known account last
+        assert_eq!(accounts.iter().map(|account| account.uid).collect::<Vec<_>>(), vec![UID + 1, UID, UID + 2]);
+        assert_eq!(
+            (accounts[0].pulls, accounts[0].newest_pull, accounts[0].last_seen),
+            (1, Some(crate::warps::from_second(2000)), Some(crate::warps::from_second(2000)))
+        );
+        assert_eq!((accounts[2].pulls, accounts[2].newest_pull), (0, None));
+        assert_eq!(accounts[2].last_seen, Some(crate::warps::from_second(3000)));
+
+        // The uid is a number and the times RFC 3339 in UTC, as the wishlist lays them out
+        let json = serde_json::to_value(&accounts).unwrap();
+        assert_eq!(json[0]["uid"], serde_json::json!(UID + 1));
+        assert_eq!(json[0]["newest_pull"], serde_json::json!("1970-01-01T00:33:20Z"));
+        assert_eq!(json[2]["newest_pull"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn an_account_serves_its_warps_its_login_and_its_sync_state() {
+        const UID: u32 = 801234567;
+        let mut store = Store::open_in_memory().unwrap();
+        let pull = |gacha_id: u32, id: i64, time: i64| Pull {
+            id: Some(id),
+            uid: UID,
+            pool: Pool::from_gacha_id(gacha_id).unwrap(),
+            gacha_id,
+            item_id: 20000,
+            rarity: 3,
+            time: crate::warps::from_second(time),
+            request_no: None,
+            batch_index: 0,
+            sources: Sources::API,
+            row: None,
+        };
+        store
+            .merge_history(UID, &[pull(1001, 1700000000000000067, 1000), pull(2142, 1700000000000000167, 1001)], Sources::API)
+            .unwrap();
+        store
+            .set_account_info(UID, &fribbels::AccountInfo { nickname: "Trailblazer".into(), level: 60, world_level: 6 })
+            .unwrap();
+        store.set_synced(UID, crate::warps::from_second(2000), None).unwrap();
+        store.set_request_counter(UID, 42).unwrap();
+        store
+            .set_currency(UID, fribbels::GachaFunds { stellar_jade: 100, oneric_shards: 5 }, crate::warps::from_second(1500))
+            .unwrap();
+
+        let detail = account_json(&store, UID).unwrap().unwrap();
+        assert_eq!(detail.pulls, 2);
+        assert_eq!(detail.newest_pull, Some(crate::warps::from_second(1001)));
+        // The pools in the window's order, those it has any of
+        assert_eq!(
+            detail.pools.iter().map(|p| (p.gacha_type, p.pool, p.pulls)).collect::<Vec<_>>(),
+            [(11, "Character", 1), (1, "Stellar Warp", 1)]
+        );
+        assert_eq!(detail.nickname.as_deref(), Some("Trailblazer"));
+        assert_eq!((detail.level, detail.world_level), (Some(60), Some(6)));
+        // Nothing of an export has been saved, only a balance moved after one
+        assert_eq!(detail.funds, Some(fribbels::GachaFunds { stellar_jade: 100, oneric_shards: 5 }));
+        assert_eq!(detail.last_export, Some(crate::warps::from_second(1500)));
+        assert_eq!((detail.trailblazer, detail.credit), (None, None));
+        // How its history stands
+        assert_eq!(detail.request_counter, Some(42));
+        assert_eq!(detail.last_sync, Some(crate::warps::from_second(2000)));
+        assert_eq!(detail.last_error, None);
+
+        // An account the database holds nothing of serves nothing
+        assert!(account_json(&store, UID + 3).unwrap().is_none());
     }
 
     #[test]

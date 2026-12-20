@@ -30,7 +30,7 @@ use crate::accounts::{Captured, SharedManager};
 #[cfg(feature = "art")]
 use crate::warps::art::{ArtCache, BannerArt, Layer, LayerArt, Manifest, Surface};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
-use crate::warps::service::{PullJson, WarpService, banner_json, banners_json, export_csv_from_pulls, json_from_pulls, summary};
+use crate::warps::service::{PullJson, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls, json_from_pulls, summary};
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -207,6 +207,9 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
     let service = service.route("/metrics", get(metrics_handler));
     #[cfg(feature = "warps")]
     let service = service
+        .route("/accounts", get(accounts_handler))
+        .route("/accounts/{uid}", get(account_handler))
+        .route("/accounts/{uid}/export", get(export_handler))
         .route("/accounts/{uid}/pulls", get(pulls_json_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/pulls/csv", get(pulls_download_handler))
         .route("/accounts/{uid}/summary", get(summary_download_handler))
@@ -265,6 +268,66 @@ async fn metrics_handler() -> Response<String> {
 
 async fn ws_handler(ws: WebSocketUpgrade, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     ws.on_upgrade(|socket| handle_socket(socket, state))
+}
+
+/// The accounts the database holds, each with how much history it has and how fresh it is: those
+/// with pulls first, the newest pull's first, so a client can default to the first
+#[cfg(feature = "warps")]
+async fn accounts_handler(Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    let store = service.store.lock().await;
+    match accounts_json(&store) {
+        Ok(accounts) => Json(accounts).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// One account: how its warps stand, what its login and saved export say of it, and how its
+/// history last fared. 404 when the database holds nothing of it
+#[cfg(feature = "warps")]
+async fn account_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    let store = service.store.lock().await;
+    match account_json(&store, uid) {
+        Ok(Some(account)) => Json(account).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "the archiver holds nothing of that account").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// The account's fribbels export, made on demand: the capture's fresh one while the account is
+/// connected and its export is complete, else the one the database saved, which outlives a
+/// restart. 404 when neither is there
+#[cfg(feature = "warps")]
+async fn export_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    // Building the export is heavy CPU work, so it happens on a blocking thread, as the
+    // websocket's initial scan does
+    let manager = state.manager.clone();
+    let live = match tokio::task::spawn_blocking(move || {
+        let manager = manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        manager
+            .account_exporter(uid)
+            .filter(|exporter| exporter.is_initialized())
+            .and_then(|exporter| exporter.export())
+    })
+    .await
+    {
+        Ok(export) => export,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if let Some(export) = live {
+        return Json(export).into_response();
+    }
+    let Some(service) = &state.warp_service else { todo!() };
+    match service.store.lock().await.export_json(uid) {
+        Ok(Some(export)) => Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(export))
+            .expect("that's a valid header")
+            .into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "the archiver holds no export of that account").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 #[cfg(feature = "warps")]

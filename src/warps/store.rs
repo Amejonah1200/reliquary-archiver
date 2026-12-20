@@ -184,6 +184,30 @@ pub struct AccountState {
     pub last_error: Option<String>,
 }
 
+/// What the database holds of an account: how many pulls of the warp types this version knows it
+/// has, when the newest was made, and when anything else was received of it — a sync, a saved
+/// export, a key
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldAccount {
+    pub uid: u32,
+    pub pulls: usize,
+    pub newest_pull: Option<Timestamp>,
+    pub last_sync: Option<Timestamp>,
+    pub last_export: Option<Timestamp>,
+    pub key_obtained_at: Option<Timestamp>,
+}
+
+impl HeldAccount {
+    /// The newest time anything was received of the account — a pull, a sync, a saved export, a
+    /// key — when anything records one
+    pub fn last_seen(&self) -> Option<Timestamp> {
+        [self.newest_pull, self.last_sync, self.last_export, self.key_obtained_at]
+            .into_iter()
+            .flatten()
+            .max()
+    }
+}
+
 /// A banner as the database knows it: what it features, what it gives on a lost 50/50, and when
 /// it ran. `begin` is `None` for a banner pieced together from outcomes alone
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,6 +284,41 @@ impl Store {
              GROUP BY uid ORDER BY MAX(latest) DESC",
         )?;
         statement.query_map([], |row| row.get(0))?.collect()
+    }
+
+    /// Every account the database holds anything of — pulls, a login or an export, a key — with
+    /// what it holds of each. Pulls from a warp type this version doesn't know are left out, as
+    /// [`Store::pulls`] leaves them out
+    pub fn held_accounts(&self) -> rusqlite::Result<Vec<HeldAccount>> {
+        let known: Vec<i64> = Pool::ALL.iter().map(|pool| pool.gacha_type() as i64).collect();
+        let placeholders = vec!["?"; known.len()].join(", ");
+        let mut statement = self.conn.prepare(&format!(
+            "WITH uids AS (SELECT uid FROM pulls UNION SELECT uid FROM accounts UNION SELECT uid FROM authkeys)
+             SELECT u.uid,
+                    (SELECT COUNT(*) FROM pulls WHERE uid = u.uid AND pool IN ({placeholders})) AS pulls,
+                    (SELECT MAX(time) FROM pulls WHERE uid = u.uid AND pool IN ({placeholders})) AS newest_pull,
+                    a.last_sync,
+                    a.last_export,
+                    k.obtained_at
+             FROM uids AS u
+             LEFT JOIN accounts AS a ON a.uid = u.uid
+             LEFT JOIN authkeys AS k ON k.uid = u.uid"
+        ))?;
+        // The warp types the two subqueries each narrow by
+        let mut args = known.clone();
+        args.extend_from_slice(&known);
+        statement
+            .query_map(rusqlite::params_from_iter(args), |row| {
+                Ok(HeldAccount {
+                    uid: row.get(0)?,
+                    pulls: row.get::<_, i64>(1)? as usize,
+                    newest_pull: row.get::<_, Option<i64>>(2)?.map(from_second),
+                    last_sync: row.get::<_, Option<i64>>(3)?.map(from_second),
+                    last_export: row.get::<_, Option<i64>>(4)?.map(from_second),
+                    key_obtained_at: row.get::<_, Option<i64>>(5)?.map(from_second),
+                })
+            })?
+            .collect()
     }
 
     /// The account's pulls. A pull from a warp type this version doesn't know is left out
@@ -1244,6 +1303,46 @@ mod tests {
         let pools: Vec<Pool> = store.pulls(UID).unwrap().iter().map(|p| p.pool).collect();
         assert_eq!(pools, [Pool::Standard]);
         assert!(store.unconfirmed_pools(UID).unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_held_of_each_account_is_counted() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .merge_history(
+                UID,
+                &[history(100086, 1001, 20000, 1000), history(100186, 1001, 20001, 2000)],
+                Sources::API,
+            )
+            .unwrap();
+        // A pull from a warp type this version doesn't know is left out of the count
+        store
+            .conn
+            .execute(
+                "INSERT INTO pulls (uid, pool, gacha_id, item_id, rarity, time, sources) VALUES (?1, 99, 9001, 20000, 3, 3000, ?2)",
+                params![UID, Sources::LIVE.bits()],
+            )
+            .unwrap();
+        // A key alone makes an account known, without any pull of it
+        let other = UID + 1;
+        store
+            .set_authkey(other, &HistoryKey::for_account(other, "secret".into()), KeyOrigin::Link, from_second(500))
+            .unwrap();
+
+        let held = store.held_accounts().unwrap();
+        assert_eq!(held.len(), 2);
+        let mine = held.iter().find(|held| held.uid == UID).unwrap();
+        assert_eq!((mine.pulls, mine.newest_pull), (2, Some(from_second(2000))));
+        assert_eq!(mine.last_seen(), Some(from_second(2000)));
+        let theirs = held.iter().find(|held| held.uid == other).unwrap();
+        assert_eq!((theirs.pulls, theirs.newest_pull), (0, None));
+        assert_eq!(theirs.last_seen(), Some(from_second(500)));
+
+        // A sync and a saved export are received too, and count as seen when newer than the pulls
+        store.set_synced(UID, from_second(4000), None).unwrap();
+        store.set_currency(UID, GachaFunds { stellar_jade: 1, oneric_shards: 1 }, from_second(5000)).unwrap();
+        let mine = store.held_accounts().unwrap().into_iter().find(|held| held.uid == UID).unwrap();
+        assert_eq!(mine.last_seen(), Some(from_second(5000)));
     }
 
     #[test]
