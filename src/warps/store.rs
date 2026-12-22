@@ -221,12 +221,14 @@ pub struct StoredBanner {
 }
 
 /// What a merge did
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Merged {
     /// Pulls that weren't known at all
     pub added: usize,
     /// Live pulls that got their ids
     pub confirmed: usize,
+    /// The confirmed pulls, as the history has them: the records the merge rewrote
+    pub confirmed_pulls: Vec<Pull>,
 }
 
 pub struct Store {
@@ -489,7 +491,9 @@ impl Store {
             }
         }
 
-        merged.confirmed = confirm_live(&tx, uid, &mut fresh, from)?;
+        let confirmed = confirm_live(&tx, uid, &mut fresh, from)?;
+        merged.confirmed = confirmed.len();
+        merged.confirmed_pulls = confirmed;
 
         for pull in fresh.iter().filter(|p| p.id.is_some()) {
             merged.added += tx.execute(
@@ -987,10 +991,10 @@ fn export_state_from(row: &Row, first: usize) -> rusqlite::Result<ExportState> {
 }
 
 /// Gives live pulls that `fresh` history pulls turn out to be their ids, and takes those pulls
-/// out of `fresh`. Returns how many live pulls were confirmed
-fn confirm_live(tx: &Transaction, uid: u32, fresh: &mut Vec<Pull>, from: Sources) -> rusqlite::Result<usize> {
+/// out of `fresh`. Returns the confirmed pulls, as the history has them
+fn confirm_live(tx: &Transaction, uid: u32, fresh: &mut Vec<Pull>, from: Sources) -> rusqlite::Result<Vec<Pull>> {
     if fresh.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     // Live pulls without an id, in the order they were made: by counter, those without one last
     let mut statement = tx.prepare(
@@ -1012,12 +1016,14 @@ fn confirm_live(tx: &Transaction, uid: u32, fresh: &mut Vec<Pull>, from: Sources
 
     let pairs = reconcile::confirm(&live, fresh);
     let mut used = HashSet::new();
+    let mut confirmed = Vec::with_capacity(pairs.len());
     for &(l, h) in &pairs {
         let pull = &fresh[h];
         tx.execute(
             "UPDATE pulls SET id = ?2, time = ?3, rarity = ?4, sources = sources | ?5 WHERE rowid = ?1",
             params![live[l].rowid, pull.id, pull.time.as_second(), pull.rarity, from.bits()],
         )?;
+        confirmed.push(pull.clone());
         used.insert(h);
     }
     let mut index = 0;
@@ -1026,7 +1032,7 @@ fn confirm_live(tx: &Transaction, uid: u32, fresh: &mut Vec<Pull>, from: Sources
         index += 1;
         keep
     });
-    Ok(pairs.len())
+    Ok(confirmed)
 }
 
 #[cfg(test)]
@@ -1085,7 +1091,11 @@ mod tests {
                 Sources::API,
             )
             .unwrap();
-        assert_eq!(merged, Merged { added: 1, confirmed: 2 });
+        assert_eq!((merged.added, merged.confirmed), (1, 2));
+        // The confirmed pulls come back as the history has them, so the merge can tell of them
+        let mut ids: Vec<i64> = merged.confirmed_pulls.iter().filter_map(|pull| pull.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1777245000000200086, 1777245000000300086]);
         assert_eq!(store.unconfirmed(UID).unwrap(), 0);
 
         let pulls = store.pulls(UID).unwrap();
@@ -1423,7 +1433,10 @@ mod tests {
                 Sources::API,
             )
             .unwrap();
-        assert_eq!(merged, Merged { added: 0, confirmed: 2 });
+        assert_eq!((merged.added, merged.confirmed), (0, 2));
+        let mut ids: Vec<i64> = merged.confirmed_pulls.iter().filter_map(|pull| pull.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1777245000000100086, 1777245000000300086]);
     }
 
     #[test]

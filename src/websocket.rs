@@ -31,7 +31,8 @@ use crate::accounts::{Captured, SharedManager};
 use crate::warps::art::{ArtCache, BannerArt, Layer, LayerArt, Manifest, Surface};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
 use crate::warps::service::{
-    PullJson, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls, json_from_pulls, summary,
+    PullJson, WarpEvent, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls, json_from_pulls,
+    summary,
 };
 
 /// Why the server could not start
@@ -744,6 +745,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
     let (mut sender, mut receiver) = socket.split();
 
     let mut captures = state.captures.subscribe();
+    // The history's half of the story, from the warp service when the capture is keeping it
+    let mut warps = state.warp_service.as_ref().map(|service| service.subscribe());
     let mut account_rx = state.selected_account_rx.clone();
 
     // Sync with GUI's current selection
@@ -786,6 +789,27 @@ async fn handle_socket(socket: WebSocket, state: Arc<WebSocketServerState>) {
                     Err(RecvError::Closed) => break,
                 }
             }
+            // The history's half of the story: live pulls the history confirmed, and corrections
+            // landing. Only the selected account's, the way the capture's are
+            warp_event = async {
+                match warps.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    // Nothing keeps warps, so no warp events ever come
+                    None => std::future::pending().await,
+                }
+            } => match warp_event {
+                Ok(WarpEvent::PullsConfirmed { uid, pulls }) => {
+                    if Some(uid) == selected_uid
+                        && let Err(e) = send_serialized_message(&mut sender, WarpEvent::PullsConfirmed { uid, pulls }).await
+                    {
+                        warn!(%e, uid, "could not send a warp event to the client");
+                        break;
+                    }
+                }
+                // The client missed events; the pulls endpoint brings it up to date again
+                Err(RecvError::Lagged(skipped)) => warn!(skipped, "WebSocket client fell behind on the warp events"),
+                Err(RecvError::Closed) => break,
+            },
             // GUI selection changed
             result = account_rx.changed() => {
                 if result.is_err() {

@@ -22,7 +22,7 @@ use reliquary_archiver::export::tracking;
 #[cfg(feature = "metrics")]
 use reliquary_archiver::metrics;
 use serde::Serialize;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tracing::{Level, debug, error, info, warn};
@@ -277,6 +277,21 @@ pub type Job = u64;
 /// Hears every [`Update`]
 type Report = Arc<dyn Fn(Update) + Send + Sync>;
 
+/// What the service tells `/ws` clients of, alongside the capture's events: the history's half of
+/// the story, as it lands
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "event")]
+pub enum WarpEvent {
+    /// Live pulls the history confirmed, rewritten records as `GET /accounts/{uid}/pulls` serves
+    /// them — or, when a correction lands and moves pity around, the account's whole history,
+    /// which the correction reaches into
+    PullsConfirmed { uid: u32, pulls: Vec<PullJson> },
+}
+
+/// How many events a slow subscriber can fall behind before it misses one: the pulls endpoint
+/// brings it up to date again
+const EVENTS_KEPT: usize = 16;
+
 enum Message {
     Command(Job, Command),
     /// Stop once the commands sent before are done, and say so
@@ -289,6 +304,8 @@ pub struct WarpService {
     tx: mpsc::UnboundedSender<Message>,
     sent: Arc<AtomicU64>,
     pub(crate) store: Arc<Mutex<Store>>,
+    /// What the service tells `/ws` clients of, for those connected to subscribe
+    events: broadcast::Sender<WarpEvent>,
 }
 
 impl WarpService {
@@ -297,6 +314,7 @@ impl WarpService {
     pub async fn start(path: Option<PathBuf>, report: impl Fn(Update) + Send + Sync + 'static) -> Option<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
         let report: Report = Arc::new(report);
+        let events = broadcast::channel(EVENTS_KEPT).0;
         let Some(path) = path else {
             error!("there's no folder to keep the warp database in");
             report(Update::Unavailable("There's no folder to keep it in".into()));
@@ -321,7 +339,7 @@ impl WarpService {
                 // they log in. Only `/metrics` reads what was kept back, so a build without counting
                 // reads nothing
                 counted!(preload_exports(&store).await);
-                (store.clone(), Worker::new(store, report))
+                (store.clone(), Worker::new(store, report, events.clone()))
             }
             Err(e) => {
                 report(Update::Unavailable(format!("Couldn't open {}: {e}", path.display())));
@@ -335,7 +353,13 @@ impl WarpService {
             tx,
             sent: Arc::default(),
             store,
+            events,
         })
+    }
+
+    /// Subscribes to the events the service tells `/ws` clients of
+    pub fn subscribe(&self) -> broadcast::Receiver<WarpEvent> {
+        self.events.subscribe()
     }
 
     /// Queues the command, and returns the job [`Update::Busy`] tells of it by
@@ -386,6 +410,8 @@ async fn preload_exports(store: &Arc<Mutex<Store>>) {
 struct Worker {
     pub(crate) store: Arc<Mutex<Store>>,
     report: Report,
+    /// What the service tells `/ws` clients of
+    events: broadcast::Sender<WarpEvent>,
     /// When to look for the account's live pulls in the history next
     due: HashMap<u32, Instant>,
     /// Accounts whose last full sync failed, the next one is full again
@@ -395,10 +421,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(store: Arc<Mutex<Store>>, report: Report) -> Self {
+    fn new(store: Arc<Mutex<Store>>, report: Report, events: broadcast::Sender<WarpEvent>) -> Self {
         Worker {
             store,
             report,
+            events,
             due: HashMap::new(),
             full_pending: HashSet::new(),
             job: 0,
@@ -557,9 +584,12 @@ impl Worker {
                 place,
                 correction,
             } => {
-                if let Err(e) = self.store.lock().await.set_correction(uid, pool, anchor, place, &correction) {
-                    error!(%e, uid, "couldn't keep the correction");
-                    self.notice(Notice::CorrectionFailed(e.to_string()));
+                match self.store.lock().await.set_correction(uid, pool, anchor, place, &correction) {
+                    Ok(()) => self.history_corrected(uid).await,
+                    Err(e) => {
+                        error!(%e, uid, "couldn't keep the correction");
+                        self.notice(Notice::CorrectionFailed(e.to_string()));
+                    }
                 }
                 self.show(uid).await;
             }
@@ -690,6 +720,7 @@ impl Worker {
                         confirmed = merged.confirmed,
                         "kept what synced before the failure"
                     );
+                    self.pulls_confirmed(uid, &merged.confirmed_pulls).await;
                 }
                 (Err(e), _) => error!(%e, uid, "couldn't keep the synced warps"),
             }
@@ -752,6 +783,7 @@ impl Worker {
                         waiting,
                     });
                 }
+                self.pulls_confirmed(uid, &merged.confirmed_pulls).await;
             }
             Err(e) => {
                 error!(%e, uid, "couldn't keep the synced warps");
@@ -844,6 +876,7 @@ impl Worker {
                     new: merged.added + merged.confirmed,
                     known,
                 });
+                self.pulls_confirmed(uid, &merged.confirmed_pulls).await;
             }
             Err(e) => self.notice(Notice::SrsImportFailed(e.to_string())),
         }
@@ -928,6 +961,7 @@ impl Worker {
                     known,
                     without_id: read.without_id,
                 });
+                self.pulls_confirmed(uid, &merged.confirmed_pulls).await;
             }
             Err(e) => self.notice(Notice::CsvImportFailed(e.to_string())),
         }
@@ -962,6 +996,58 @@ impl Worker {
 
     fn notice(&self, notice: Notice) {
         (self.report)(Update::Notice(notice));
+    }
+
+    /// The account's pulls as the JSON history serves them, of those whose id is in `ids`, or the
+    /// whole history when `ids` is empty. Outcomes are worked out over the whole history either
+    /// way, so a record is the one `GET /accounts/{uid}/pulls` serves for that pull
+    async fn pulls_json(&self, uid: u32, ids: &[i64]) -> Vec<PullJson> {
+        let store = self.store.lock().await;
+        let mut pulls = match store.pulls(uid) {
+            Ok(pulls) => pulls,
+            Err(e) => {
+                warn!(%e, uid, "couldn't read the pulls back to tell of what changed");
+                return Vec::new();
+            }
+        };
+        let records = json_from_pulls(&store, uid, &mut pulls);
+        if ids.is_empty() {
+            return records;
+        }
+        let wanted: HashSet<String> = ids.iter().map(|id| id.to_string()).collect();
+        records
+            .into_iter()
+            .filter(|record| record.id.as_deref().is_some_and(|id| wanted.contains(id)))
+            .collect()
+    }
+
+    /// Tells `/ws` clients the live pulls with the ids in `confirmed` now have the record the
+    /// history gave them
+    async fn pulls_confirmed(&self, uid: u32, confirmed: &[Pull]) {
+        if confirmed.is_empty() {
+            return;
+        }
+        let ids: Vec<i64> = confirmed.iter().filter_map(|pull| pull.id).collect();
+        let pulls = self.pulls_json(uid, &ids).await;
+        if !pulls.is_empty() {
+            self.tell(WarpEvent::PullsConfirmed { uid, pulls });
+        }
+    }
+
+    /// Tells `/ws` clients the account's whole history, as it stands after a correction moved
+    /// pity around
+    async fn history_corrected(&self, uid: u32) {
+        let pulls = self.pulls_json(uid, &[]).await;
+        if !pulls.is_empty() {
+            self.tell(WarpEvent::PullsConfirmed { uid, pulls });
+        }
+    }
+
+    /// Tells the `/ws` clients listening, and nothing to anyone when none are
+    fn tell(&self, event: WarpEvent) {
+        if let Err(e) = self.events.send(event) {
+            debug!(%e, "no WebSocket client is listening for warp events");
+        }
     }
 }
 
@@ -1574,6 +1660,7 @@ mod tests {
                     heard.lock().unwrap().push(what);
                 }
             }),
+            broadcast::channel(EVENTS_KEPT).0,
         );
         // No authkey, as after one expired: the sync stops before it asks the history
         worker.handle(Command::Sync(801234567)).await;
@@ -1597,6 +1684,7 @@ mod tests {
                         ));
                     }
                 }),
+                broadcast::channel(EVENTS_KEPT).0,
             )
         };
         let pull = |n: i64, item_id: u32, rarity: u8| Pull {
@@ -1668,6 +1756,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_confirmation_tells_the_websocket_clients_of_the_pull_it_gave_an_id() {
+        const UID: u32 = 801234567;
+        let (events, mut heard) = broadcast::channel(EVENTS_KEPT);
+        let mut worker = Worker::new(
+            Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap())),
+            Arc::new(|_| {}),
+            events,
+        );
+        // The pull as the capture kept it: no id yet, waiting for the history
+        worker
+            .store
+            .lock()
+            .await
+            .record_live(UID, &fribbels::Pull {
+                gacha_id: 2142,
+                request_no: Some(1577),
+                captured_at: crate::warps::from_second(1_700_000_000),
+                banner: None,
+                items: vec![fribbels::PulledItem {
+                    item_id: 20000,
+                    rarity: Some(3),
+                }],
+            })
+            .unwrap();
+
+        // The history's record of it arrives as a CSV import, and the live pull gets its id
+        let csv = "id,gacha_type,gacha_id,item_id,rarity,time\n1700000000000000067,11,2142,20000,3,2023-11-14T22:13:20Z\n";
+        worker
+            .handle(Command::ImportCsv {
+                path: csv.into(),
+                uid: UID,
+            })
+            .await;
+
+        match heard.recv().await.unwrap() {
+            WarpEvent::PullsConfirmed { uid, pulls } => {
+                assert_eq!(uid, UID);
+                assert_eq!(pulls.len(), 1);
+                // The record as GET /accounts/{uid}/pulls serves it, id and all
+                assert_eq!(pulls[0].id.as_deref(), Some("1700000000000000067"));
+                assert_eq!(pulls[0].time, "2023-11-14T22:13:20Z");
+                // The fields confirmation never rewrites stay put
+                assert_eq!(pulls[0].request_no, Some(1577));
+                assert_eq!(pulls[0].batch_index, 0);
+            }
+        }
+        // The same import again confirms nothing, and tells of nothing
+        worker
+            .handle(Command::ImportCsv {
+                path: csv.into(),
+                uid: UID,
+            })
+            .await;
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn outcomes_known_from_banners_survive_a_csv_round_trip_and_guesses_do_not() {
         const UID: u32 = 801234567;
         let pull = |n: i64, gacha_id: u32, item_id: u32, rarity: u8| Pull {
@@ -1686,6 +1831,7 @@ mod tests {
         let mut from = Worker::new(
             Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap())),
             Arc::new(|_| {}),
+            broadcast::channel(EVENTS_KEPT).0,
         );
         let pulls = [
             pull(0, 2142, 1003, 5),
@@ -1719,6 +1865,7 @@ mod tests {
         let mut into = Worker::new(
             Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap())),
             Arc::new(|_| {}),
+            broadcast::channel(EVENTS_KEPT).0,
         );
         into.handle(Command::ImportCsv {
             path: {
@@ -1785,6 +1932,33 @@ mod tests {
         // Nothing is known of the banner's rate ups, so there's no outcome
         assert_eq!(json["result"], serde_json::Value::Null);
         assert_eq!(json["request_no"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_confirmed_pulls_event_keeps_the_wire_format_the_wishlist_asks_for() {
+        use super::WarpEvent;
+        let uid = 701_456_212;
+        let pulls = vec![PullJson {
+            id: Some("1700000000000000067".into()),
+            uid,
+            gacha_type: 11,
+            pool: "Character",
+            gacha_id: 2142,
+            item_id: 1006,
+            name: String::new(),
+            rarity: 5,
+            time: "2023-11-14T22:13:20Z".into(),
+            request_no: Some(1577),
+            batch_index: 0,
+            result: None,
+        }];
+        let event = WarpEvent::PullsConfirmed { uid, pulls };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["event"], serde_json::json!("PullsConfirmed"));
+        assert_eq!(json["uid"], serde_json::json!(uid));
+        // The pulls are the records GET /accounts/{uid}/pulls serves, id and all
+        assert_eq!(json["pulls"][0]["id"], serde_json::json!("1700000000000000067"));
+        assert_eq!(json["pulls"][0]["request_no"], serde_json::json!(1577));
     }
 
     #[test]
