@@ -465,6 +465,12 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        // The request just kept holds the newest number the account has: number the imported pulls
+        // from it, so a provisional record can be matched with the history's by request_no and
+        // batch_index. A failure costs the numbers, not the pull, and the next live one tries again
+        if let Err(e) = backfill_request_numbers(&mut self.conn, uid) {
+            tracing::warn!(%e, uid, "couldn't number the imported pulls from the live ones");
+        }
         Ok(true)
     }
 
@@ -1035,6 +1041,140 @@ fn confirm_live(tx: &Transaction, uid: u32, fresh: &mut Vec<Pull>, from: Sources
     Ok(confirmed)
 }
 
+/// Numbers the imported pulls from the request counters the live ones hold: every request the ids
+/// put in order, counted from the nearest request a live pull gave a number to, so a provisional
+/// record can be matched with the history's by `request_no` and `batch_index`
+///
+/// The live pulls are the anchors: the confirmed ones where their ids fall among the imported
+/// requests, and the ones still waiting for an id above them all. A number a live pull holds is
+/// never taken, so a request that would land on one is left unnumbered rather than given a number
+/// the game has already used
+fn backfill_request_numbers(conn: &mut Connection, uid: u32) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let unnumbered: i64 = tx.query_row("SELECT COUNT(*) FROM pulls WHERE uid = ?1 AND request_no IS NULL", [uid], |row| {
+        row.get(0)
+    })?;
+    if unnumbered == 0 {
+        return Ok(0);
+    }
+
+    let mut statement = tx.prepare(
+        "SELECT id, pool, gacha_id, item_id, rarity, time, request_no, batch_index, sources, rowid
+         FROM pulls WHERE uid = ?1",
+    )?;
+    let pulls: Vec<Pull> = statement
+        .query_map([uid], |row| {
+            let Some(pool) = known_pool(row, 1)? else {
+                return Ok(None);
+            };
+            Ok(Some(Pull {
+                id: row.get(0)?,
+                uid,
+                pool,
+                gacha_id: row.get(2)?,
+                item_id: row.get(3)?,
+                rarity: row.get(4)?,
+                time: from_second(row.get(5)?),
+                request_no: row.get(6)?,
+                batch_index: row.get(7)?,
+                sources: Sources::from_bits_retain(row.get(8)?),
+                row: Some(row.get(9)?),
+            }))
+        })?
+        .filter_map(Result::transpose)
+        .collect::<rusqlite::Result<_>>()?;
+    drop(statement);
+
+    // The numbers the live pulls hold, whether or not they have their ids yet
+    let taken: HashSet<i64> = pulls.iter().filter_map(|pull| pull.request_no.map(i64::from)).collect();
+    // The requests the ids put the pulls in, oldest first. The live pulls without an id are in
+    // none of them, and they're the newest requests the account has
+    let groups = reconcile::group_requests(&pulls);
+    let numbered_request: Vec<Option<u32>> = groups
+        .iter()
+        .map(|group| group.iter().filter_map(|&i| pulls[i].request_no).max())
+        .collect();
+    let top = pulls
+        .iter()
+        .filter(|pull| pull.id.is_none())
+        .filter_map(|pull| pull.request_no)
+        .max();
+
+    let mut numbered = 0;
+    let mut assigned = vec![false; groups.len()];
+    // Up from each numbered request: the imported requests after it count on from it
+    let mut from: Option<u32> = None;
+    for (position, group) in groups.iter().enumerate() {
+        if let Some(request) = numbered_request[position] {
+            from = Some(request);
+            continue;
+        }
+        let Some(last) = from else { continue };
+        let mut request = i64::from(last) + 1;
+        while taken.contains(&request) {
+            request += 1;
+        }
+        let Ok(request) = u32::try_from(request) else { break };
+        numbered += number_group(&tx, group, &pulls, request)?;
+        assigned[position] = true;
+        from = Some(request);
+    }
+    // Down from the newest number: the imported requests before the first numbered one count back
+    // from it, and without a numbered request they count back from the live pulls still waiting
+    // for their id
+    let mut from = top;
+    for position in (0..groups.len()).rev() {
+        if assigned[position] {
+            continue;
+        }
+        if let Some(request) = numbered_request[position] {
+            from = Some(request);
+            continue;
+        }
+        let Some(last) = from else { break };
+        let mut request = i64::from(last) - 1;
+        while taken.contains(&request) {
+            request -= 1;
+        }
+        if request < 0 {
+            break;
+        }
+        let Ok(request) = u32::try_from(request) else { break };
+        numbered += number_group(&tx, &groups[position], &pulls, request)?;
+        assigned[position] = true;
+        from = Some(request);
+    }
+
+    tx.commit()?;
+    Ok(numbered)
+}
+
+/// Gives a request's still-unnumbered pulls `request`, each the next `batch_index`: a request only
+/// partially seen live keeps the indexes its live pulls hold, and the rest pick up after them
+fn number_group(tx: &Transaction, group: &[usize], pulls: &[Pull], request: u32) -> rusqlite::Result<usize> {
+    let after = group
+        .iter()
+        .filter(|&&i| pulls[i].request_no.is_some())
+        .map(|&i| pulls[i].batch_index)
+        .max()
+        .map_or(0, |batch| u32::from(batch) + 1);
+    let mut numbered = 0;
+    let mut place = 0u32;
+    for &i in group {
+        if pulls[i].request_no.is_some() {
+            continue;
+        }
+        tx.execute("UPDATE pulls SET request_no = ?2, batch_index = ?3 WHERE rowid = ?1", params![
+            pulls[i].row,
+            request,
+            after + place
+        ])?;
+        place += 1;
+        numbered += 1;
+    }
+    Ok(numbered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,6 +1250,88 @@ mod tests {
             .merge_history(UID, &[history(1777245000000300086, 1001, 20000, 1011)], Sources::API)
             .unwrap();
         assert_eq!(again, Merged::default());
+    }
+
+    #[test]
+    fn imported_pulls_are_numbered_from_the_counter_the_live_pulls_hold() {
+        let mut store = Store::open_in_memory().unwrap();
+        // An imported history of three requests: a ten pull, then a single on each of two banners
+        let base = 1777245000000100086i64;
+        let mut imported: Vec<Pull> = (0..10)
+            .map(|k| history(base + i64::from(k) * 100, 2142, 20000 + k, 900 + i64::from(k)))
+            .collect();
+        imported.push(history(base + 1000, 1001, 20010, 910));
+        imported.push(history(base + 1100, 2142, 20011, 911));
+        store.merge_history(UID, &imported, Sources::API).unwrap();
+
+        // The live pull holds counter 3, so the three requests before it are the account's 0, 1, 2
+        assert!(store.record_live(UID, &live(3, 1001, vec![20012], 1000)).unwrap());
+
+        let pulls = store.pulls(UID).unwrap();
+        assert_eq!(pulls.len(), 13);
+        assert!(pulls.iter().all(|pull| pull.request_no.is_some()));
+        // The ten pull is the first request, its pulls numbered 0 to 9 within it
+        let mut ten: Vec<u8> = pulls
+            .iter()
+            .filter(|pull| pull.request_no == Some(0))
+            .map(|pull| pull.batch_index)
+            .collect();
+        ten.sort_unstable();
+        assert_eq!(ten, (0..10u8).collect::<Vec<u8>>());
+        // The two singles after it are requests one and two
+        let mut singles: Vec<(u32, u8)> = pulls
+            .iter()
+            .filter(|pull| pull.request_no == Some(1) || pull.request_no == Some(2))
+            .map(|pull| (pull.request_no.unwrap(), pull.batch_index))
+            .collect();
+        singles.sort_unstable();
+        assert_eq!(singles, [(1, 0), (2, 0)]);
+        // The live pull keeps the counter it was captured with
+        let kept = pulls.iter().find(|pull| pull.id.is_none()).unwrap();
+        assert_eq!((kept.request_no, kept.batch_index), (Some(3), 0));
+    }
+
+    #[test]
+    fn the_numbering_runs_on_from_the_requests_the_history_confirmed() {
+        let mut store = Store::open_in_memory().unwrap();
+        let base = 1777245000000100086i64;
+        store.merge_history(UID, &[history(base, 1001, 20000, 900)], Sources::API).unwrap();
+        // A live pull at counter 1 numbers the import before it as request 0
+        assert!(store.record_live(UID, &live(1, 2142, vec![20011], 1000)).unwrap());
+        let kept = store.pulls(UID).unwrap().into_iter().find(|pull| pull.id == Some(base)).unwrap();
+        assert_eq!(kept.request_no, Some(0));
+
+        // The history confirms the live pull, then brings in a request the capture missed
+        store
+            .merge_history(UID, &[history(base + 100, 2142, 20011, 1000)], Sources::API)
+            .unwrap();
+        store
+            .merge_history(UID, &[history(base + 200, 1001, 20001, 1100)], Sources::API)
+            .unwrap();
+        // An import on its own changes no number
+        let missed = store
+            .pulls(UID)
+            .unwrap()
+            .into_iter()
+            .find(|pull| pull.id == Some(base + 200))
+            .unwrap();
+        assert_eq!(missed.request_no, None);
+
+        // The next live pull at counter 3 numbers the missed request as 2
+        assert!(store.record_live(UID, &live(3, 1001, vec![20002], 1200)).unwrap());
+        let pulls = store.pulls(UID).unwrap();
+        assert_eq!(pulls.len(), 4);
+        let mut numbered: Vec<(Option<u32>, u8)> = pulls.iter().map(|pull| (pull.request_no, pull.batch_index)).collect();
+        numbered.sort_unstable();
+        assert_eq!(numbered, [(Some(0), 0), (Some(1), 0), (Some(2), 0), (Some(3), 0)]);
+
+        // And the pull after that changes no number already given
+        assert!(store.record_live(UID, &live(4, 1001, vec![20003], 1300)).unwrap());
+        let pulls = store.pulls(UID).unwrap();
+        assert_eq!(pulls.len(), 5);
+        let mut numbered: Vec<(Option<u32>, u8)> = pulls.iter().map(|pull| (pull.request_no, pull.batch_index)).collect();
+        numbered.sort_unstable();
+        assert_eq!(numbered, [(Some(0), 0), (Some(1), 0), (Some(2), 0), (Some(3), 0), (Some(4), 0)]);
     }
 
     #[test]
