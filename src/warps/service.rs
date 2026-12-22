@@ -1071,7 +1071,12 @@ pub async fn export_csv_from_pulls<AW: AsyncWrite + std::marker::Unpin>(
     });
     let outcomes = recorded_outcomes(pulls, &rate_ups, &corrections, complete, |item| db.warp_item_rarity(item));
     let text = csv::write(pulls, &outcomes, |item| db.warp_item_name(item));
-    path.write_all(text.as_bytes()).await
+    path.write_all(text.as_bytes()).await?;
+    // tokio's File counts a write as done the moment it's handed to a blocking thread, before that thread
+    // has run, so without a flush the bytes may not be in the file yet when the caller reads it back — and
+    // a write that failed on that thread would go unreported, since the error only surfaces on a later
+    // write or flush
+    path.flush().await
 }
 
 /// One pull as the JSON history serves it: the CSV's columns, with `id` a string — pull ids are
