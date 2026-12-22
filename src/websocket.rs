@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio::task::AbortHandle;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{debug, error, info, warn};
 
@@ -230,6 +231,10 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/ws", get(ws_handler))
         .layer(Extension(state.clone()))
         .layer(cors_layer(cors_origins))
+        // Compresses the answers for the clients whose `accept-encoding` accepts gzip or deflate,
+        // and leaves the rest alone — including the WebSocket handshake, which has no body to
+        // compress, and the answers too small or already compressed to be worth it
+        .layer(CompressionLayer::new())
         .into_make_service();
 
     let task = tokio::spawn(async move {
@@ -1000,5 +1005,68 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn the_answers_are_compressed_only_for_the_clients_that_accept_them() {
+        use crate::accounts::MultiAccountManager;
+
+        // Give the metrics answer something to say, so it's big enough to be worth compressing
+        metrics::install();
+        ::metrics::counter!("reliquary_packets_total").increment(1);
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            #[cfg(feature = "warps")]
+            warp_service: None,
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        // A client that accepts gzip gets the answer compressed with it
+        let (headers, body) = fetch(port, "gzip").await;
+        assert!(headers.contains("content-encoding: gzip"), "{headers}");
+        assert!(!String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
+
+        // A client that accepts deflate gets the answer compressed with that instead
+        let (headers, body) = fetch(port, "deflate").await;
+        assert!(headers.contains("content-encoding: deflate"), "{headers}");
+        assert!(!String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
+
+        // A client that accepts neither gets the answer as it is
+        let (headers, body) = fetch(port, "").await;
+        assert!(!headers.contains("content-encoding"), "{headers}");
+        assert!(String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
+
+        stop.abort();
+    }
+
+    /// One GET of the server's `/metrics`, answering with the response's headers, lowercased, and
+    /// its body. `accept_encoding` is what the client says it accepts
+    #[cfg(feature = "metrics")]
+    async fn fetch(port: u16, accept_encoding: &str) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut request = format!("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        if !accept_encoding.is_empty() {
+            request.push_str("Accept-Encoding: ");
+            request.push_str(accept_encoding);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let head = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the response has no headers");
+        let headers = String::from_utf8_lossy(&response[..head]).to_lowercase();
+        (headers, response[head + 4..].to_vec())
     }
 }
