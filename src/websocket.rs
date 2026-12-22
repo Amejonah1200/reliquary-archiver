@@ -408,19 +408,55 @@ struct PullQuery {
     since: Option<String>,
     /// At most this many, the newest
     limit: Option<usize>,
+    /// Only the pulls still waiting for their id (`unconfirmed`), only those the history has
+    /// (`confirmed`), or both, comma separated in any order; both by default
+    only: Option<String>,
 }
 
-/// The records the query keeps: of its pool, banner and time, the newest `limit` of those. `None`
-/// for a `since` that isn't a time. The outcomes are worked out over the whole history before
-/// this, so what a pull turned out to be doesn't change with what's asked for
+/// Which of the provisional and confirmed pulls a history query keeps
 #[cfg(feature = "warps")]
-fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Option<Vec<PullJson>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Confirmation {
+    Both,
+    Unconfirmed,
+    Confirmed,
+}
+
+/// What `only` asked for: `unconfirmed`, `confirmed`, or both. An empty list, like no list at
+/// all, asks for both
+#[cfg(feature = "warps")]
+fn confirmation(only: Option<&str>) -> Result<Confirmation, String> {
+    let mut unconfirmed = false;
+    let mut confirmed = false;
+    for part in only.unwrap_or_default().split(',').map(str::trim) {
+        match part.to_ascii_lowercase().as_str() {
+            "" => {}
+            "unconfirmed" => unconfirmed = true,
+            "confirmed" => confirmed = true,
+            other => return Err(format!("'{other}' isn't unconfirmed or confirmed")),
+        }
+    }
+    Ok(match (unconfirmed, confirmed) {
+        (true, true) | (false, false) => Confirmation::Both,
+        (true, false) => Confirmation::Unconfirmed,
+        (false, true) => Confirmation::Confirmed,
+    })
+}
+
+/// The records the query keeps: of its pool, banner and time, the newest `limit` of those, and of
+/// those only the unconfirmed or confirmed as `only` asks. `Err` for a `since` that isn't a time
+/// or an `only` that's neither. The outcomes are worked out over the whole history before this, so
+/// what a pull turned out to be doesn't change with what's asked for
+#[cfg(feature = "warps")]
+fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Result<Vec<PullJson>, String> {
+    let confirmation = confirmation(query.only.as_deref())?;
     let since = match query.since.as_deref() {
         Some(text) => {
             let time = text
                 .parse::<Timestamp>()
                 .ok()
-                .or_else(|| Timestamp::from_second(text.parse().ok()?).ok())?;
+                .or_else(|| Timestamp::from_second(text.parse().ok()?).ok())
+                .ok_or_else(|| format!("'{text}' isn't a time, as RFC 3339 or Unix seconds"))?;
             // The records' times are written the same way, so they compare in order as strings
             Some(time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
         }
@@ -432,18 +468,23 @@ fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Option<Vec<PullJson>> 
             query.gacha_type.is_none_or(|gacha_type| record.gacha_type == gacha_type)
                 && query.gacha_id.is_none_or(|gacha_id| record.gacha_id == gacha_id)
                 && since.as_deref().is_none_or(|since| record.time.as_str() >= since)
+                && match confirmation {
+                    Confirmation::Both => true,
+                    Confirmation::Unconfirmed => record.id.is_none(),
+                    Confirmation::Confirmed => record.id.is_some(),
+                }
         })
         .collect();
     if let Some(limit) = query.limit {
         let drop = kept.len().saturating_sub(limit);
         kept.drain(..drop);
     }
-    Some(kept)
+    Ok(kept)
 }
 
 /// The account's pulls as JSON: the same records the CSV export writes, with `id` a string, so
 /// the 19-digit ids keep their last digits in JavaScript. The query narrows them by pool, banner,
-/// time and size
+/// time, size and which are confirmed
 #[cfg(feature = "warps")]
 async fn pulls_json_handler(
     Path(uid): Path<u32>,
@@ -461,15 +502,8 @@ async fn pulls_json_handler(
     let guard = store.lock().await;
     let records = json_from_pulls(&guard, uid, &mut pulls);
     match narrowed(records, &query) {
-        Some(records) => Json(records).into_response(),
-        None => {
-            let since = query.since.as_deref().unwrap_or_default();
-            (
-                StatusCode::BAD_REQUEST,
-                format!("'{since}' isn't a time, as RFC 3339 or Unix seconds"),
-            )
-                .into_response()
-        }
+        Ok(records) => Json(records).into_response(),
+        Err(reason) => (StatusCode::BAD_REQUEST, reason).into_response(),
     }
 }
 
@@ -823,6 +857,7 @@ mod tests {
             gacha_id,
             since: since.map(str::to_string),
             limit,
+            only: None,
         };
         let times = |records: Vec<PullJson>| records.into_iter().map(|record| record.time).collect::<Vec<_>>();
 
@@ -851,7 +886,43 @@ mod tests {
         let kept = narrowed(records.clone(), &query(None, None, None, Some(2))).unwrap();
         assert_eq!(times(kept), ["2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
         // A time that isn't a time is refused
-        assert!(narrowed(records, &query(None, None, Some("yesterday".into()), None)).is_none());
+        assert!(narrowed(records, &query(None, None, Some("yesterday".into()), None)).is_err());
+    }
+
+    #[test]
+    fn the_history_query_narrows_by_which_pulls_are_confirmed() {
+        let records = vec![
+            record(11, 2142, "2023-11-14T22:13:20Z"),
+            PullJson {
+                id: None,
+                ..record(11, 2142, "2023-11-14T22:14:20Z")
+            },
+            record(12, 3142, "2023-11-14T22:15:20Z"),
+            PullJson {
+                id: None,
+                ..record(12, 3142, "2023-11-14T22:16:20Z")
+            },
+        ];
+        let query = |only: Option<&str>| PullQuery {
+            gacha_type: None,
+            gacha_id: None,
+            since: None,
+            limit: None,
+            only: only.map(str::to_string),
+        };
+        let times = |records: Vec<PullJson>| records.into_iter().map(|record| record.time).collect::<Vec<_>>();
+
+        // Both by default, and when asked for both
+        assert_eq!(narrowed(records.clone(), &query(None)).unwrap().len(), 4);
+        assert_eq!(narrowed(records.clone(), &query(Some("unconfirmed,confirmed"))).unwrap().len(), 4);
+        // Only the ones waiting for their id
+        let kept = narrowed(records.clone(), &query(Some("unconfirmed"))).unwrap();
+        assert_eq!(times(kept), ["2023-11-14T22:14:20Z", "2023-11-14T22:16:20Z"]);
+        // Only the ones the history has
+        let kept = narrowed(records.clone(), &query(Some("confirmed"))).unwrap();
+        assert_eq!(times(kept), ["2023-11-14T22:13:20Z", "2023-11-14T22:15:20Z"]);
+        // Neither is refused
+        assert!(narrowed(records, &query(Some("maybe"))).is_err());
     }
 
     #[cfg(feature = "art")]
