@@ -34,7 +34,7 @@ use crate::warps::item;
 use crate::warps::service::Command::{self, ImportCsv, ImportSrs};
 use crate::warps::service::{
     GachaStandingJson, PullJson, WarpEvent, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls,
-    gacha_json, gacha_stats_json, json_from_pulls, status_json, summary,
+    gacha_json, gacha_stats_json, json_from_pulls, status_json,
 };
 use crate::warps::stats::{Correction, Outcome, Place};
 use crate::warps::Pool;
@@ -228,7 +228,6 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}/gacha/pulls/csv", get(pulls_download_handler))
         .route("/accounts/{uid}/status", get(status_handler))
         .route("/accounts/{uid}/status/sync", post(status_sync_handler))
-        .route("/accounts/{uid}/summary", get(summary_download_handler))
         .route("/info/banners", get(banners_handler))
         .route("/info/banners/{id}", get(banner_handler));
     #[cfg(feature = "art")]
@@ -844,19 +843,6 @@ async fn status_sync_handler(Path(uid): Path<u32>, Extension(state): Extension<A
     let Some(service) = &state.warp_service else { todo!() };
     service.send(Command::Sync(uid));
     StatusCode::ACCEPTED.into_response()
-}
-
-#[cfg(feature = "warps")]
-async fn summary_download_handler(
-    Path(uid): Path<u32>,
-    Extension(state): Extension<Arc<WebSocketServerState>>,
-) -> axum::response::Response {
-    let Some(service) = &state.warp_service else { todo!() };
-    let store = service.store.lock().await;
-    match summary(&store, uid, Timestamp::now()) {
-        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-    }
 }
 
 /// Every banner the database knows, as JSON: what it features and when it ran. The baked list

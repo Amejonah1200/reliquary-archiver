@@ -1620,9 +1620,8 @@ fn correction_json(correction: &Correction) -> CorrectionJson {
 }
 
 /// What the record says: each pool's average pity, 50/50 record, carried-in counters and whether
-/// the oldest pity may be short — the per-pool statistics `/summary` served, without the standing
-/// and without anything that isn't the record. The 5★ history comes from the pulls, filtered to
-/// 5★, and isn't repeated here
+/// the oldest pity may be short — without the standing and without anything that isn't the record.
+/// The 5★ history comes from the pulls, filtered to 5★, and isn't repeated here
 pub fn gacha_stats_json(store: &Store, uid: u32) -> rusqlite::Result<GachaStatsJson> {
     let pulls = store.pulls(uid)?;
     let rate_ups = store.rate_ups()?;
