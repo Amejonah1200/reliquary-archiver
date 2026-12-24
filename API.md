@@ -23,9 +23,11 @@ Answers are compressed for clients whose `accept-encoding` accepts gzip or defla
 - **`gacha_type`** is the game's warp type number, as the history numbers it: `1` Stellar Warp
   (standard), `2` Departure Warp, `11` Character, `12` Light Cone, `21` Collab Character,
   `22` Collab Light Cone.
-- **Items are bare ids** (`item_id`, `rate_up`, `off`, `art_item`). Names and rarities are on no
-  wire: clients resolve them from the game data they bundle.
-- **Errors** are a status code and a plain-text body saying why — never JSON.
+- **Items are bare ids** (`item_id`, `rate_up`, `off`, `art_item`, and `trailblazer`, the
+  Trailblazer's character id). Names and rarities are on no wire: clients resolve them from the
+  game data they bundle.
+- **Errors** are a status code and a JSON body saying why — `{"error": "<message>"}` — never a
+  bare string.
 - **`404` means the archiver holds nothing of that thing.** `/gacha` and `/status` are the
   exceptions by design: an account with no warps on record still stands at nothing, which is an
   answer.
@@ -34,7 +36,7 @@ Answers are compressed for clients whose `accept-encoding` accepts gzip or defla
 
 | Route | Feature | What it answers |
 |---|---|---|
-| `GET /` | | liveness, `200 OK` |
+| `GET /` | | a liveness answer, as JSON |
 | `GET /metrics` | `metrics` | Prometheus text |
 | `GET /accounts` | `warps` | every account the database holds anything of |
 | `GET /accounts/{uid}` | `warps` | one account's profile |
@@ -51,8 +53,31 @@ Answers are compressed for clients whose `accept-encoding` accepts gzip or defla
 | `GET /info/banners` | `warps` | every banner the database knows |
 | `GET /info/banners/{id}` | `warps` | one banner |
 | `GET /info/banners/{id}/art` | `art` | a banner's art layout, linked at its source |
+| `GET /info/art/{file}` | `art` | an art file, as a redirect to its source — or, asked, cached and served |
 | `GET /info/art/items/{item}` | `art` | an item's icon, as a redirect to its source |
 | `GET /ws` | | the live capture's events, and the history's |
+
+## Liveness
+
+### `GET /`
+
+A liveness answer, as JSON:
+
+```json
+{
+  "status": "ok",
+  "version": "0.20.0",
+  "uptime_seconds": 3600,
+  "features": { "warps": true, "art": true, "metrics": true, "stream": true }
+}
+```
+
+- `status` is `"ok"` whenever the server answers — reaching it at all is the liveness.
+- `version` is the archiver's own version.
+- `uptime_seconds` is how long the server has been up.
+- `features` says which halves this build compiled in, so a client knows which routes can answer:
+  `warps` (the account and warp routes), `art`, `metrics`, and `stream` (the capture the server
+  rides on).
 
 ## Accounts
 
@@ -69,9 +94,10 @@ then by uid. A client can default to the first.
     "nickname": "Tripwire",
     "level": 60,
     "world_level": 6,
-    "trailblazer": "Imaginary",
+    "trailblazer": 8001,
     "pulls": 1234,
     "newest_pull": "2026-12-20T10:00:00Z",
+    "funds": { "stellar_jade": 1234, "oneric_shards": 56, "standard_passes": 3, "special_passes": 12, "starlight": 34 },
     "last_seen": "2026-12-24T08:00:00Z"
   }
 ]
@@ -80,7 +106,11 @@ then by uid. A client can default to the first.
 `nickname`, `level`, `world_level` and `trailblazer` are `null` until a login or an export has
 said them; `newest_pull` is `null` for an account with no pulls; `last_seen` is the newest time
 anything was received of the account — a pull, a sync, a saved export, a key — and `null` when
-nothing records it.
+nothing records it. `trailblazer` is the character id of the Trailblazer it plays — `8000` and up,
+one id per path and gender — which clients resolve from their game data, as they do every other id
+here. `funds` is the same
+object `/gacha` serves, from the same live-else-saved holdings, standing at `0` when there are
+none.
 
 ### `GET /accounts/{uid}`
 
@@ -93,13 +123,17 @@ database holds nothing of it.
   "nickname": "Tripwire",
   "level": 60,
   "world_level": 6,
-  "trailblazer": "Imaginary",
+  "trailblazer": 8001,
+  "pulls": 1234,
+  "newest_pull": "2026-12-20T10:00:00Z",
+  "funds": { "stellar_jade": 1234, "oneric_shards": 56, "standard_passes": 3, "special_passes": 12, "starlight": 34 },
   "last_seen": "2026-12-24T08:00:00Z",
   "last_export": "2026-12-24T07:30:00Z"
 }
 ```
 
-The pulls, the standing and the archiver's own state have names now: `/gacha/pulls`, `/gacha` and
+The profile is the list's object plus `last_export` — the same fields, the same shape. The pull
+records, the standing and the archiver's own state have names now: `/gacha/pulls`, `/gacha` and
 `/status`.
 
 ### `GET /accounts/{uid}/export`
@@ -110,14 +144,18 @@ connected and its export is complete, else the one the database saved, which out
 
 The body is the export format the optimizer reads: `source`, `build`, `version`, `metadata`
 (`uid`, `trailblazer`), `gacha` (`stellar_jade`, `oneric_shards`), `materials`, `light_cones`,
-`relics`, `characters`, `recon_relics`.
+`relics`, `characters`, `recon_relics`. The export's own `metadata.trailblazer` stays the
+optimizer's `"Stelle"`/`"Caelus"` name: that field is the optimizer's schema, and it reads it as
+a name — the Trailblazer's character id is already in the export's `characters` list, and the id
+is what the account routes serve.
 
 ### `GET /accounts/{uid}/inventory`
 
-What the account holds: the whole material bag — credits ride in it as one stack among the rest,
-there's no field of their own for them — and when the bag was last received. Like `/export`, the
-live capture's bag while the account is connected, else the saved export's. `404` when neither is
-there.
+What the account holds: the whole material bag — every item the bag reports, consumables among
+them — with credits riding in it as one stack among the rest, there's no field of their own for
+them, and with when the bag was last received. Relics, light cones and characters are not here:
+they're in `/export`. Like `/export`, the live capture's bag while the account is connected, else
+the saved export's. `404` when neither is there.
 
 ```json
 {
@@ -141,9 +179,7 @@ stands at nothing, which is an answer.
 ```json
 {
   "uid": 800000001,
-  "funds": { "stellar_jade": 1234, "oneric_shards": 56 },
-  "pass_tickets": 12,
-  "starlight": 34,
+  "funds": { "stellar_jade": 1234, "oneric_shards": 56, "standard_passes": 3, "special_passes": 12, "starlight": 34 },
   "pools": [
     {
       "gacha_type": 11,
@@ -162,9 +198,12 @@ stands at nothing, which is an answer.
 }
 ```
 
-- `funds`, `pass_tickets` (Star Rail Special Pass, material `102`) and `starlight` (Undying
-  Starlight, material `252` — a planner converts it to passes at 20:1 itself) come from the same
-  live-else-saved holdings as `/inventory`, and stand at `0` when there are none.
+- `funds` holds the resources warps are bought with: `stellar_jade` and `oneric_shards` as the
+  account's currency; `standard_passes` (Star Rail Pass, material `101`, for the standard and
+  departure warps) and `special_passes` (Star Rail Special Pass, material `102`, for the event
+  warps); and `starlight` (Undying Starlight, material `252` — a planner converts it to special
+  passes at 20:1 itself). All are counted from the bag. They come from the same live-else-saved
+  holdings as `/inventory`, and stand at `0` when there are none.
 - `pools` covers character, light cone and standard always, plus every pool with pulls.
   `gacha_id` is the banner the pool's standing belongs to — running now, or the last it ran — and
   `null` when no banner of it has been recorded.
@@ -188,7 +227,9 @@ from `/gacha/pulls`, filtered to 5★. Same pool coverage as `/gacha`; never `40
       "gacha_type": 11,
       "avg_pity5": 62.3,
       "won5": 4,
-      "played5": 6,
+      "lost5": 2,
+      "won4": 20,
+      "lost4": 15,
       "carried_in": {
         "pity5": 30,
         "pity4": null,
@@ -202,7 +243,11 @@ from `/gacha/pulls`, filtered to 5★. Same pool coverage as `/gacha`; never `40
 }
 ```
 
-`won5`/`played5` are the 50/50s won and played, over the 5 stars where it's known.
+`won5`/`lost5` are the 50/50 record for the 5 stars, and `won4`/`lost4` the same for a banner's
+rate-up 4 stars: won and lost, the win rate `won5`/(`won5`+`lost5`) and `won4`/(`won4`+`lost4`).
+Neither counts a star that arrived guaranteed — its 50/50 having been lost before it — or one the
+record can't tell, and neither is a count of stars pulled: every 5 star pulled is `count5` on
+`/gacha`, every 4 star `count4`.
 `carried_in` is what the counters were set to before the pool's first pull, when the user said —
 `null` when they never did. `starts_unknown` says the pulls may not reach back to the account's
 first warp and nothing was said of what came before them: the oldest pity may be short.
@@ -266,52 +311,63 @@ The pool, the item's name and rarity are not here: clients resolve them from `ga
 
 - `pity` is the counter the pull was made at: the 4 star counter for a 4 star, the 5 star counter
   otherwise.
-- `result` is `"won"`, `"lost"` or `"guaranteed"` for a 5 star where that's known from a record
-  of the banner, `null` otherwise.
+- `result` is `"won"`, `"lost"` or `"guaranteed"` for a 4 or 5 star on a banner with a raised
+  rate, where the banner's record tells how its 50/50 went; `null` otherwise — a 3 star, a banner
+  without a raised rate, or one the record can't tell.
 - `corrected` says a correction is pinned to this pull, at or after its row, so the pity and
   outcome are the user's. The corrected values are baked into `pity` and `result`; the flag says
   *that* these numbers are user-set.
 - The outcomes and the pity are worked out over the whole history before the query narrows
   anything, so what a pull turned out to be doesn't change with what's asked for.
 
-The query narrows, and `400`s for a `since` that isn't a time or an `only` that isn't one of
-those:
+The query narrows, and `400`s for a `since` that isn't a time, an `only` that isn't one of those,
+or a `direction` that isn't `asc` or `desc`:
 
 | Parameter | Narrows by |
 |---|---|
 | `gacha_type` | the pulls of this warp type |
 | `gacha_id` | the pulls of this banner |
 | `since` | pulls from this time on, as RFC 3339 or Unix seconds |
-| `limit` | at most this many, the newest |
+| `limit` | at most this many, the first in the order `direction` asks for |
 | `only` | `unconfirmed`, `confirmed` and `corrected`, comma separated in any order; all by default |
 
 `unconfirmed` keeps the pulls still waiting for their id, `confirmed` those the history has;
 `corrected` keeps the pulls a correction is pinned to, and combines with the rest —
 `only=corrected,unconfirmed` is the corrected pulls that are still unconfirmed.
 
-Pulls come oldest first, in the order they were made: known ids sort among themselves, pulls
-without one by when they were seen, after any pull with an id from the same second.
+The order is asked for, not narrowed: `direction` is `asc` — oldest first, the order the pulls
+were made in, the default — or `desc`, newest first. `limit` follows it, keeping the first N in
+that order, so `asc` keeps the oldest N and `desc` the newest N. Pulls sort by the time they were
+made: known ids among themselves, pulls without one by when they were seen, after any pull with
+an id from the same second.
+
+`since` doubles as a paging cursor going forward: asking with `direction=asc` and a `since` at
+the newest pull seen so far walks the history a page at a time toward the present. Times are to
+the second, so a page cut mid-second repeats that second's pulls on the next page. A `desc` page
+is simply the newest N and doesn't continue with `since`.
 
 ### `POST /accounts/{uid}/gacha/pulls`
 
 Imports a warp history, as a multipart upload. A file named `*.csv` is imported as a warp history
-CSV; a file named `starrailstation-backup_YYYY-MM-DD.dat` as a Star Rail Station backup.
-`201` ("Uploading...") once at least one file was accepted, `400` for a body without one or with
-a file neither import reads.
+CSV; a file named `starrailstation-backup_YYYY-MM-DD.dat` as a Star Rail Station backup. The
+upload is tried and aborted as one: `201` ("Uploading...") only when every file was accepted;
+`400` for a body without one or with a file neither import reads — then none are imported, the
+parsable ones rejected with the rest.
 
 Imports run through the service's command queue, like a sync: the outcome is observable as the
-pulls arrive and as `/status`'s `last_sync` and `last_error` move.
+pulls arrive and in `/status`, where the key's `last_sync` and `last_error` move.
 
 ### `GET /accounts/{uid}/gacha/pulls/csv`
 
-The pull record as CSV, `text/csv`, the same order and the same worked-out outcomes as the JSON:
+The pull record as CSV, `text/csv`, the same order and the same worked-out outcomes as the JSON.
+Deducible fields are off it, as in the JSON: the pool from `gacha_type`, the name and the rarity
+from `item_id`, which clients resolve from their game data.
 
 ```
-id,uid,gacha_type,pool,gacha_id,item_id,name,rarity,time,request_no,batch_index,result
+id,uid,gacha_type,gacha_id,item_id,time,request_no,batch_index,result
 ```
 
-`id`, `request_no` and `result` are empty where they're `null` on the wire; `name` is the item's
-name from the baked game data, empty when unknown.
+`id`, `request_no` and `result` are empty where they're `null` on the wire.
 
 ## Status
 
@@ -319,21 +375,33 @@ name from the baked game data, empty when unknown.
 
 Whether the archiver is keeping the account up to date: its own machinery — the key it syncs
 with, when it last synced and what went wrong when it didn't, and when it next looks at the
-history. An account it has never heard of answers with nulls rather than a `404`, like `/gacha`.
+history, all of it belonging to the key. An account it has never heard of answers with an empty
+`key` rather than a `404`, like `/gacha`.
 
 ```json
 {
   "uid": 800000001,
-  "key": { "origin": "capture", "obtained_at": "2026-12-01T10:00:00Z" },
-  "last_sync": "2026-12-24T07:00:00Z",
-  "last_error": null,
-  "next_look": "2026-12-24T09:30:00Z"
+  "key": {
+    "authkey": {
+      "origin": "capture",
+      "obtained_at": "2026-12-24T06:00:00Z",
+      "valid": true,
+      "last_sync": "2026-12-24T07:00:00Z",
+      "last_error": null,
+      "next_look": "2026-12-24T09:30:00Z"
+    }
+  }
 }
 ```
 
-- `key` is the authkey it has for the account — where it came from (`"capture"`, `"cache"` or
-  `"link"`) and when it got it — or `null` when it has none.
-- `last_error` is what went wrong when a sync didn't.
+- `key` is an object keyed by the type of key it holds — `"authkey"` today, room for others as
+  they come. It is empty `{}` only for an account that never had one: a key once held stays here,
+  expired or refused, until a new one replaces it.
+- Each key says where it came from (`"capture"`, `"cache"` or `"link"`) and when the archiver got
+  it. `valid` says whether it still works: an authkey is worth asking the history with for 24
+  hours from `obtained_at`; past that, or once the game has refused it, it's `false` until the
+  capture brings a new one.
+- `last_sync` and `last_error` are when it last synced, and what went wrong when it didn't.
 - `next_look` is when the history is next looked at for the live pulls waiting, `null` when none
   wait or the key no longer works.
 
@@ -341,8 +409,9 @@ history. An account it has never heard of answers with nulls rather than a `404`
 
 Fetches the history from the game now. The service handles commands one at a time and a sync
 walks the game's history API pool by pool, so this answers `202` once queued rather than blocking:
-the outcome is observable in `/status` as `last_sync`, `last_error` and `next_look` move. A sync
-needs a working authkey — when there isn't one the queued command fails and `last_error` says why.
+the outcome is observable in `/status` as the key's `last_sync`, `last_error` and `next_look`
+move. A sync needs a working authkey — when there isn't one the queued command fails and
+`last_error` says why.
 
 ## Info
 
@@ -366,10 +435,9 @@ Star Rail Station and what the capture has seen are both in the database.
 ]
 ```
 
-- `title` is the banner's name to show: its pool's label, then the name of the 5 star it features.
-  Nothing has a banner's own name, the game's packets and Star Rail Station's list alike, so this
-  stands in for one, the way the warp screen shows a pool's label over its featured item's name.
-  The label alone when no featured 5 star's name is known.
+- `title` is the banner's name to show. The game keeps banner names in its TextMap, which the
+  archiver doesn't read yet; until it does, this stands in for one — what it's made of is the
+  archiver's business.
 - `begin`/`end` are `null` for one that doesn't end (or hasn't been seen to begin).
 - `rate_up` are the items with a raised rate, 5 and 4 stars; `off` is what the banner gives on a
   lost 50/50, as far as outcomes or a backup told.
@@ -385,14 +453,15 @@ The banner `id`, or `404` when the database doesn't know it.
 
 The art routes are a directory, not a proxy: hsr-warp-art's files are content-addressed and
 immutable, and they sit in an R2 bucket behind Cloudflare's cache, so the archiver hands out links
-to the source and lets the browser and the CDN cache from there. The one file the archiver fetches
-is the manifest (`index.json`), never edge-cached — it's how a new version is found out — with a
-kept copy standing in for a day, and for a source that can't be reached at all.
+to the source and lets the browser and the CDN cache from there — a redirect by default, and the
+bytes themselves only when a request asks for them with `?cache=1`. What the archiver fetches on
+its own is the manifest (`index.json`), never edge-cached — it's how a new version is found out —
+with a kept copy standing in for a day, and for a source that can't be reached at all; and any art
+file asked for with `?cache=1`, which it then keeps under the cache folder.
 
 The source is hsr-warp-art's bucket (`https://sparxie.anemew.me`) unless
-`RELIQUARY_ARCHIVER_WARP_ART` says otherwise. An http(s) value there is a source to link to; a
-folder value still feeds the GUI's own art cache, but has no browser-reachable URL to link to, so
-the art routes answer `503` while one is set.
+`RELIQUARY_ARCHIVER_WARP_ART` says otherwise. The value must be an http(s) URL; one that isn't is
+refused, and the default source is used with a warning logged.
 
 ### `GET /info/banners/{id}/art`
 
@@ -446,15 +515,34 @@ source, and the panel behind them.
 
 Statuses: `404` when the database doesn't know the banner, when it features no 5 star the game's
 data rates (so its art is filed under none), or when the manifest has none of that banner; `502`
-when the manifest can't be had; `503` when there's no cache folder to keep it in or the source is
-a folder.
+when the manifest can't be had; `503` when there's no cache folder to keep it in.
+
+A client that would rather have the archiver serve a layer's bytes, or serve them from its cache,
+can ask for the same path at `GET /info/art/{file}` below.
+
+### `GET /info/art/{file}`
+
+An art file, by the path the manifest files it under — `characters/1306/avatar.jxl`, say, the path
+a layer `url` carries after the source's base — and versioned the same way, `?v=`.
+
+By default this is a `302` redirect to the file's address at the art's source,
+`{source}/{file}?v={version}`, transparent to the `<img>` and the CDN that consume it. A request
+carrying `?cache=1` gets the bytes from the archiver instead: the file is fetched from the source
+once, kept under the cache folder, and served from there — for clients that would rather get
+everything from one place, or that can't reach the source's CDN. The cache is keyed by the
+version, so a new version is a new address and an old one is never stale.
+
+Statuses: `502` when the file can't be had from the source in cache mode; `503` when there's no
+cache folder to keep it in. A plain redirect only points — whether the file is there is the
+source's answer.
 
 ### `GET /info/art/items/{item}`
 
 An item's icon, as a `302` redirect to the icon's address at the art's source, versioned the same
-way. An item's icon isn't enumerated in any manifest, so this route is the directory that maps an
-id to a link — and a redirect is transparent to the `<img>` that consumes it. This is what pairs
-with the `item_id` the JSON history gives each pull.
+way — or, with `?cache=1`, fetched once, cached and served the way `GET /info/art/{file}` does.
+An item's icon isn't enumerated in any manifest, so this route is the directory that maps an id to
+a link — and a redirect is transparent to the `<img>` that consumes it. This is what pairs with
+the `item_id` the JSON history gives each pull.
 
 Statuses: `404` when the art has no icon for that item; `502`/`503` as above.
 
@@ -490,7 +578,7 @@ The redesign is breaking, confirmed OK. What's gone, and what serves it now:
 | `Summary`'s wire fields for key, sync, banners, names, 5★ highlights | `/status`, `/info/banners`, `/gacha/pulls` — or gone, clients resolve `item_id` from their own game data |
 | `PullJson`'s `pool` label, `name`, `rarity` | derived client-side from `gacha_type` and `item_id` |
 | `BannerJson`'s `pool` label and item `name`/`rarity` | `pool` from `gacha_type`; items reduced to bare id arrays |
-| `GET /info/banners/{id}/art/{layer}` (the byte proxy) | gone — the manifest's layer `url`s point at the source |
+| `GET /info/banners/{id}/art/{layer}` (the byte proxy) | `GET /info/art/{file}` — a redirect to the source by default, cached bytes when asked |
 
 The `Summary` struct and the service's `summary()` stay internal: the GUI hears them in process,
 never over the wire.
