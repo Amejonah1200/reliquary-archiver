@@ -33,7 +33,7 @@ use crate::warps::art::{ArtCache, BannerArt, Layer, LayerArt, Manifest, Surface}
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
 use crate::warps::service::{
     GachaStandingJson, PullJson, WarpEvent, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls,
-    gacha_json, json_from_pulls, summary,
+    gacha_json, gacha_stats_json, json_from_pulls, summary,
 };
 use crate::warps::item;
 
@@ -220,6 +220,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}/export", get(export_handler))
         .route("/accounts/{uid}/inventory", get(inventory_handler))
         .route("/accounts/{uid}/gacha", get(gacha_handler))
+        .route("/accounts/{uid}/gacha/stats", get(gacha_stats_handler))
         .route("/accounts/{uid}/gacha/pulls", get(pulls_json_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/gacha/pulls/csv", get(pulls_download_handler))
         .route("/accounts/{uid}/summary", get(summary_download_handler))
@@ -500,6 +501,19 @@ async fn gacha_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<Web
         standing,
     })
     .into_response()
+}
+
+/// What the record says: each pool's average pity, 50/50 record, carried-in counters and whether
+/// the oldest pity may be short. The 5★ history and the standing aren't here — they're
+/// `/gacha/pulls` and `/gacha`
+#[cfg(feature = "warps")]
+async fn gacha_stats_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    let store = service.store.lock().await;
+    match gacha_stats_json(&store, uid) {
+        Ok(stats) => Json(stats).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 #[cfg(feature = "warps")]
@@ -1346,6 +1360,72 @@ mod tests {
         );
         assert_eq!(body["unconfirmed"], serde_json::json!(0));
         assert_eq!(body["request_counter"], serde_json::Value::Null);
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_gacha_stats_serve_what_the_record_says() {
+        use crate::accounts::MultiAccountManager;
+        use crate::warps::{Pool, Pull, Sources};
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-gacha-stats-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        service
+            .store
+            .lock()
+            .await
+            .merge_history(
+                UID,
+                &[Pull {
+                    id: Some(1_700_000_000_000_000_067),
+                    uid: UID,
+                    pool: Pool::Character,
+                    gacha_id: 2142,
+                    item_id: 1006,
+                    rarity: 5,
+                    time: crate::warps::from_second(1_700_000_000),
+                    request_no: None,
+                    batch_index: 0,
+                    sources: Sources::API,
+                    row: None,
+                }],
+                Sources::API,
+            )
+            .unwrap();
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/gacha/stats"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["uid"], serde_json::json!(UID));
+        // Character, light cone and standard stand whether they've been pulled on or not
+        assert_eq!(
+            body["pools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pool| pool["gacha_type"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [11, 12, 1]
+        );
+        // The one pull was a 5 star at pity 1, nothing was said of what came before it, and the
+        // history doesn't reach back to the account's first warp
+        assert_eq!(body["pools"][0]["avg_pity5"], serde_json::json!(1.0));
+        assert_eq!(body["pools"][0]["carried_in"], serde_json::Value::Null);
+        assert_eq!(body["pools"][0]["starts_unknown"], serde_json::json!(true));
 
         stop.abort();
         service.finish().await;

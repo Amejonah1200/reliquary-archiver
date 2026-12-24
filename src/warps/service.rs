@@ -1558,6 +1558,94 @@ pub fn gacha_json(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Result<G
     })
 }
 
+/// A correction as the record serves it and as `PUT /gacha/corrections` takes it: what the user
+/// said the counters and a 50/50 were
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CorrectionJson {
+    pub pity5: Option<u32>,
+    pub pity4: Option<u32>,
+    pub guarantee5: Option<bool>,
+    pub guarantee4: Option<bool>,
+    /// `won`, `lost` or `guaranteed`, null when the correction didn't say how a 50/50 went
+    pub outcome: Option<&'static str>,
+}
+
+/// One pool's record, as `GET /accounts/{uid}/gacha/stats` serves it: what the record says about
+/// the pool, without its standing — that's `/gacha` — and without anything that isn't the record
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PoolRecordJson {
+    /// The game's warp type number, as the history numbers it
+    pub gacha_type: u32,
+    pub avg_pity5: Option<f32>,
+    /// 50/50s won and played, over the 5 stars where it's known
+    pub won5: usize,
+    pub played5: usize,
+    /// What the counters were set to before the pool's first pull, when the user said
+    pub carried_in: Option<CorrectionJson>,
+    /// The pulls may not reach back to the account's first warp, and nothing was said of what came
+    /// before them: the oldest pity may be short
+    pub starts_unknown: bool,
+}
+
+/// What the record says, as `GET /accounts/{uid}/gacha/stats` serves it
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GachaStatsJson {
+    pub uid: u32,
+    /// Every pool with pulls, plus character, light cone and standard always
+    pub pools: Vec<PoolRecordJson>,
+}
+
+/// A correction as the wire serves it, the outcome in the same words the pulls and the corrections
+/// route use
+fn correction_json(correction: &Correction) -> CorrectionJson {
+    CorrectionJson {
+        pity5: correction.pity5,
+        pity4: correction.pity4,
+        guarantee5: correction.guarantee5,
+        guarantee4: correction.guarantee4,
+        outcome: match correction.outcome {
+            Some(Outcome::Won) => Some("won"),
+            Some(Outcome::Lost) => Some("lost"),
+            Some(Outcome::Guaranteed) => Some("guaranteed"),
+            _ => None,
+        },
+    }
+}
+
+/// What the record says: each pool's average pity, 50/50 record, carried-in counters and whether
+/// the oldest pity may be short — the per-pool statistics `/summary` served, without the standing
+/// and without anything that isn't the record. The 5★ history comes from the pulls, filtered to
+/// 5★, and isn't repeated here
+pub fn gacha_stats_json(store: &Store, uid: u32) -> rusqlite::Result<GachaStatsJson> {
+    let pulls = store.pulls(uid)?;
+    let rate_ups = store.rate_ups()?;
+    let refs: Vec<&Pull> = pulls.iter().collect();
+    let db = get_database();
+    let account = store.account(uid)?;
+    let complete = history_complete(&account, &pulls);
+    let corrections = store.corrections(uid)?;
+    let no_corrections = Corrections::new();
+
+    let pools: Vec<PoolRecordJson> = Pool::ALL
+        .iter()
+        .filter(|&&pool| matches!(pool, Pool::Character | Pool::LightCone | Pool::Standard) || pulls.iter().any(|p| p.pool == pool))
+        .map(|&pool| {
+            let corrections = corrections.get(&pool).unwrap_or(&no_corrections);
+            let stats = pool_stats(pool, &refs, &rate_ups, corrections, complete, |item| db.warp_item_rarity(item));
+            PoolRecordJson {
+                gacha_type: pool.gacha_type(),
+                avg_pity5: stats.avg_pity5,
+                won5: stats.won5,
+                played5: stats.played5,
+                carried_in: stats.carried_in.as_ref().map(correction_json),
+                starts_unknown: stats.starts_unknown,
+            }
+        })
+        .collect();
+
+    Ok(GachaStatsJson { uid, pools })
+}
+
 /// When to look in the history next for the account's live pulls, at `now`: none when none are
 /// waiting or the key no longer works
 fn next_look_for(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Result<Option<Timestamp>> {
@@ -2336,5 +2424,85 @@ mod tests {
         // never been reset
         assert_eq!((character.pity5, character.pity4), (0, 1));
         assert_eq!((standing.unconfirmed, standing.request_counter), (0, Some(0)));
+    }
+
+    #[test]
+    fn the_record_says_what_the_pulls_work_out_to() {
+        use crate::warps::stats::POOL_START;
+
+        const UID: u32 = 801234567;
+        let pull = |uid: u32| Pull {
+            id: Some(1_700_000_000_000_000_067),
+            uid,
+            pool: Pool::Character,
+            gacha_id: 2142,
+            item_id: 1006,
+            rarity: 5,
+            time: crate::warps::from_second(1_700_000_000),
+            request_no: None,
+            batch_index: 0,
+            sources: Sources::API,
+            row: None,
+        };
+
+        // The history reaches back to the account's first warp, the user said the counters were
+        // carried in at, and the 5 star's 50/50 went
+        let mut kept = Store::open_in_memory().unwrap();
+        kept.merge_history(UID, &[pull(UID)], Sources::API).unwrap();
+        kept.set_request_counter(UID, 0).unwrap();
+        let row = kept.pulls(UID).unwrap()[0].row.unwrap();
+        kept.set_correction(
+            UID,
+            Pool::Character,
+            POOL_START,
+            Place::After,
+            &Correction {
+                pity5: Some(40),
+                pity4: Some(7),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        kept.set_correction(
+            UID,
+            Pool::Character,
+            row,
+            Place::At,
+            &Correction {
+                outcome: Some(Outcome::Won),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stats = gacha_stats_json(&kept, UID).unwrap();
+        assert_eq!(stats.uid, UID);
+        assert_eq!(stats.pools.iter().map(|pool| pool.gacha_type).collect::<Vec<_>>(), [11, 12, 1]);
+        let character = &stats.pools[0];
+        // The carried-in pity counts towards the pull that came after it
+        assert_eq!(character.avg_pity5, Some(41.0));
+        assert_eq!((character.won5, character.played5), (1, 1));
+        assert_eq!(
+            character.carried_in,
+            Some(CorrectionJson {
+                pity5: Some(40),
+                pity4: Some(7),
+                guarantee5: None,
+                guarantee4: None,
+                outcome: None,
+            })
+        );
+        assert!(!character.starts_unknown);
+
+        // Another account whose history doesn't reach back, and nothing was said of what came
+        // before: the oldest pity may be short. Its pull's id ends in its uid's last digits, as
+        // ids do
+        let mut partial = Store::open_in_memory().unwrap();
+        partial.merge_history(UID + 1, &[Pull { id: Some(1_700_000_000_000_000_068), ..pull(UID + 1) }], Sources::API).unwrap();
+        let stats = gacha_stats_json(&partial, UID + 1).unwrap();
+        let character = &stats.pools[0];
+        assert!(character.starts_unknown);
+        assert_eq!(character.carried_in, None);
+        assert_eq!(character.avg_pity5, Some(1.0));
     }
 }
