@@ -117,6 +117,10 @@ impl OptimizerExporter {
             }
             self.materials.insert(material.id, material.clone());
         }
+        if !materials.is_empty() {
+            // The bag arrived with this packet, so this is when the account's holdings were last seen
+            self.materials_updated = Some(jiff::Timestamp::now());
+        }
 
         (relics, light_cones, materials)
     }

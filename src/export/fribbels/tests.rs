@@ -379,3 +379,33 @@ fn banners_are_read_with_their_rate_ups() {
     // The exporter keeps them for its own gacha results
     assert_eq!(exporter.banners()[&2142].rate_up_item_list, [1009, 1110, 1207, 1511]);
 }
+
+#[test]
+fn the_bag_says_when_it_last_arrived() {
+    use reliquary::network::command::proto::GetBagScRsp::GetBagScRsp;
+    use reliquary::network::command::proto::Material::Material as ProtoMaterial;
+
+    let mut exporter = OptimizerExporter::new();
+    assert!(exporter.materials_updated().is_none());
+
+    // A bag without any materials says nothing of when they arrived
+    exporter.handle_inventory(GetBagScRsp::default());
+    assert!(exporter.materials_updated().is_none());
+
+    // A bag carrying materials records when they arrived
+    let db = get_database();
+    let tid = db
+        .item_config
+        .0
+        .iter()
+        .map(|cfg| cfg.ID)
+        .find(|tid| export_proto_material(db, &ProtoMaterial { tid: *tid, num: 1, ..Default::default() }).is_some())
+        .expect("the game data has an item that reads as a material");
+    exporter.handle_inventory(GetBagScRsp {
+        material_list: vec![ProtoMaterial { tid, num: 12, ..Default::default() }],
+        ..Default::default()
+    });
+    assert!(exporter.materials_updated().is_some());
+    assert_eq!(exporter.materials().len(), 1);
+    assert_eq!(exporter.materials().values().next().unwrap().count, 12);
+}

@@ -15,7 +15,7 @@ use futures::sink::SinkExt;
 use futures::stream::{SplitSink, StreamExt};
 use futures::{AsyncReadExt, TryStreamExt};
 use jiff::Timestamp;
-use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerEvent};
+use reliquary_archiver::export::fribbels::{CaptureEvent, Material, OptimizerEvent};
 use reliquary_archiver::export::tracking;
 #[cfg(feature = "metrics")]
 use reliquary_archiver::metrics;
@@ -217,6 +217,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts", get(accounts_handler))
         .route("/accounts/{uid}", get(account_handler))
         .route("/accounts/{uid}/export", get(export_handler))
+        .route("/accounts/{uid}/inventory", get(inventory_handler))
         .route("/accounts/{uid}/pulls", get(pulls_json_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/pulls/csv", get(pulls_download_handler))
         .route("/accounts/{uid}/summary", get(summary_download_handler))
@@ -339,6 +340,93 @@ async fn export_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<We
         Ok(None) => (StatusCode::NOT_FOUND, "the archiver holds no export of that account").into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
+}
+
+/// One stack of the account's material bag, as `GET /accounts/{uid}/inventory` serves it
+#[cfg(feature = "warps")]
+#[derive(Serialize)]
+struct MaterialJson {
+    id: u32,
+    count: u32,
+}
+
+/// What the account holds, as `GET /accounts/{uid}/inventory` serves it: the whole material bag —
+/// credit rides in it as one stack among the rest, there's no field of its own for it — and when
+/// the bag was last received
+#[cfg(feature = "warps")]
+#[derive(Serialize)]
+struct InventoryJson {
+    uid: u32,
+    materials: Vec<MaterialJson>,
+    /// When the bag was last received; null when nothing records it
+    updated: Option<Timestamp>,
+}
+
+/// The saved export as far as `/inventory` reads it: the material bag, and only it. The export's
+/// own type isn't deserializable — its `source`, `build` and trailblazer are `&'static str` — so
+/// the bag is read back through this
+#[cfg(feature = "warps")]
+#[derive(Deserialize)]
+struct SavedMaterials {
+    materials: Vec<Material>,
+}
+
+/// What the account holds: the whole material bag, credit among it as one stack. The live
+/// capture's bag while the account is connected and its export is complete, else the one the
+/// database saved, which outlives a restart. 404 when neither is there
+#[cfg(feature = "warps")]
+async fn inventory_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    // The manager's lock is the one the capture's heavy command reading takes, so the bag is read
+    // on a blocking thread, as the export handler does — only the clone is this handler's own work
+    let manager = state.manager.clone();
+    let live = match tokio::task::spawn_blocking(move || {
+        let manager = manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        manager
+            .account_exporter(uid)
+            .filter(|exporter| exporter.is_initialized())
+            .map(|exporter| {
+                let materials: Vec<Material> = exporter.materials().values().cloned().collect();
+                (materials, exporter.materials_updated())
+            })
+    })
+    .await
+    {
+        Ok(live) => live,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let (materials, updated) = match live {
+        Some((materials, updated)) => (materials, updated),
+        None => {
+            let Some(service) = &state.warp_service else { todo!() };
+            let store = service.store.lock().await;
+            let saved = match store.export_json(uid) {
+                Ok(Some(saved)) => saved,
+                Ok(None) => return (StatusCode::NOT_FOUND, "the archiver holds no export of that account").into_response(),
+                Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+            };
+            let materials: SavedMaterials = match serde_json::from_str(&saved) {
+                Ok(materials) => materials,
+                Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+            };
+            let updated = match store.export_state(uid) {
+                Ok(state) => state.and_then(|state| state.last_export),
+                Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+            };
+            (materials.materials, updated)
+        }
+    };
+    Json(InventoryJson {
+        uid,
+        materials: materials
+            .iter()
+            .map(|material| MaterialJson {
+                id: material.id,
+                count: material.count,
+            })
+            .collect(),
+        updated,
+    })
+    .into_response()
 }
 
 #[cfg(feature = "warps")]
@@ -1007,6 +1095,79 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn the_inventory_serves_the_saved_export_s_bag() {
+        use reliquary_archiver::export::fribbels::{Export, GachaFunds, Material, Metadata};
+
+        use crate::accounts::MultiAccountManager;
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-inventory-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        let export = Export {
+            source: "reliquary_archiver",
+            build: "test",
+            version: 4,
+            metadata: Metadata {
+                uid: Some(UID),
+                trailblazer: Some("Destruction"),
+            },
+            gacha: GachaFunds {
+                stellar_jade: 100,
+                oneric_shards: 5,
+            },
+            // Credit rides in the bag as one stack among the rest, as the export keeps it
+            materials: vec![
+                Material {
+                    id: 102,
+                    name: "Pass Ticket".into(),
+                    count: 12,
+                    expire_time: None,
+                },
+                Material {
+                    id: 1,
+                    name: "Credit".into(),
+                    count: 5000,
+                    expire_time: None,
+                },
+            ],
+            light_cones: vec![],
+            relics: vec![],
+            characters: vec![],
+            recon_relics: vec![],
+        };
+        service.store.lock().await.save_export(UID, &export, crate::warps::from_second(1_700_000_000)).unwrap();
+
+        // No capture is connected, so the saved export is what there is to serve
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/inventory"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["uid"], serde_json::json!(UID));
+        assert_eq!(body["materials"], serde_json::json!([
+            { "id": 102, "count": 12 },
+            { "id": 1, "count": 5000 }
+        ]));
+        assert_eq!(body["updated"], serde_json::json!("2023-11-14T22:13:20Z"));
+
+        // An account no export was saved of serves nothing
+        let (headers, _) = fetch(port, &format!("/accounts/{}/{UID}/inventory", UID + 1), "").await;
+        assert!(headers.starts_with("http/1.1 404"), "{headers}");
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn the_answers_are_compressed_only_for_the_clients_that_accept_them() {
@@ -1027,31 +1188,30 @@ mod tests {
         let (port, stop) = serve(0, &state, &[]).await.unwrap();
 
         // A client that accepts gzip gets the answer compressed with it
-        let (headers, body) = fetch(port, "gzip").await;
+        let (headers, body) = fetch(port, "/metrics", "gzip").await;
         assert!(headers.contains("content-encoding: gzip"), "{headers}");
         assert!(!String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
 
         // A client that accepts deflate gets the answer compressed with that instead
-        let (headers, body) = fetch(port, "deflate").await;
+        let (headers, body) = fetch(port, "/metrics", "deflate").await;
         assert!(headers.contains("content-encoding: deflate"), "{headers}");
         assert!(!String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
 
         // A client that accepts neither gets the answer as it is
-        let (headers, body) = fetch(port, "").await;
+        let (headers, body) = fetch(port, "/metrics", "").await;
         assert!(!headers.contains("content-encoding"), "{headers}");
         assert!(String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
 
         stop.abort();
     }
 
-    /// One GET of the server's `/metrics`, answering with the response's headers, lowercased, and
-    /// its body. `accept_encoding` is what the client says it accepts
-    #[cfg(feature = "metrics")]
-    async fn fetch(port: u16, accept_encoding: &str) -> (String, Vec<u8>) {
+    /// One GET of the server's `path`, answering with the response's headers, lowercased, and its
+    /// body. `accept_encoding` is what the client says it accepts
+    async fn fetch(port: u16, path: &str, accept_encoding: &str) -> (String, Vec<u8>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let mut request = format!("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        let mut request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
         if !accept_encoding.is_empty() {
             request.push_str("Accept-Encoding: ");
             request.push_str(accept_encoding);

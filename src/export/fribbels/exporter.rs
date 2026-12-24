@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use jiff::Timestamp;
 use reliquary::network::command::proto::Avatar::Avatar as ProtoCharacter;
 use reliquary::network::command::{GameCommand, command_id};
 use tracing::{debug, info, instrument, trace, warn};
@@ -18,6 +19,8 @@ pub struct OptimizerExporter {
     pub(super) banners: HashMap<u32, BannerInfo>,
     pub(super) gacha: GachaFunds,
     pub(super) materials: BTreeMap<u32, Material>,
+    /// When the bag of materials last arrived, so whoever serves it live can say how fresh it is
+    pub(super) materials_updated: Option<Timestamp>,
     pub(super) light_cones: BTreeMap<u32, LightCone>,
     pub(super) relics: BTreeMap<u32, Relic>,
     /// relic recon relics keep a stable id throughout the event
@@ -47,6 +50,7 @@ impl OptimizerExporter {
             banners: HashMap::new(),
             gacha: GachaFunds::default(),
             materials: BTreeMap::new(),
+            materials_updated: None,
             light_cones: BTreeMap::new(),
             relics: BTreeMap::new(),
             recon_relics: Vec::new(),
@@ -80,6 +84,11 @@ impl OptimizerExporter {
         &self.materials
     }
 
+    /// When the bag of materials last arrived, once a packet has carried it
+    pub fn materials_updated(&self) -> Option<Timestamp> {
+        self.materials_updated
+    }
+
     /// Light cones by unique id
     pub fn light_cones(&self) -> &BTreeMap<u32, LightCone> {
         &self.light_cones
@@ -105,6 +114,7 @@ impl OptimizerExporter {
         self.banners.clear();
         self.gacha = GachaFunds::default();
         self.materials.clear();
+        self.materials_updated = None;
         self.light_cones.clear();
         self.relics.clear();
         self.recon_relics.clear();
