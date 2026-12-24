@@ -470,6 +470,17 @@ impl ArtCache {
         state.fetched = Some(fetched);
     }
 
+    /// A file's address under the source, versioned by the manifest's hash of it — or the game
+    /// build, when the manifest has none: the bucket's edge cache keeps files a year, and a new
+    /// version is then a new address rather than a stale copy. `Err` for a folder source, which
+    /// has files to read but no browser-reachable URL to link to
+    pub(crate) fn url(&self, manifest: &Manifest, file: &str) -> Result<String, ArtError> {
+        match &self.source {
+            Source::Url(base) => Ok(format!("{base}/{file}?v={}", manifest.version(file))),
+            Source::Folder(_) => Err(ArtError("the art's source is a folder, which has no URL to link to".into())),
+        }
+    }
+
     /// A file from the art, kept exactly as it is: fetched once per version and served from the
     /// cache folder ever after, so a kept copy can never be stale
     pub async fn file(&self, manifest: &Manifest, file: &str) -> Result<Vec<u8>, ArtError> {

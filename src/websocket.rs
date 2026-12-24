@@ -29,7 +29,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::accounts::{Captured, SharedManager};
 #[cfg(feature = "art")]
-use crate::warps::art::{ArtCache, BannerArt, Layer, LayerArt, Manifest, Surface};
+use crate::warps::art::{ArtCache, BannerArt, Layer, Manifest, Surface, Weight};
 use crate::warps::item;
 use crate::warps::service::Command::{self, ImportCsv, ImportSrs};
 use crate::warps::service::{
@@ -234,7 +234,6 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
     #[cfg(feature = "art")]
     let service = service
         .route("/info/banners/{id}/art", get(banner_art_handler))
-        .route("/info/banners/{id}/art/{layer}", get(banner_art_layer_handler))
         .route("/info/art/items/{item}", get(item_icon_handler));
     let service = service
         .route("/ws", get(ws_handler))
@@ -888,9 +887,9 @@ async fn banner_handler(Path(id): Path<u32>, Extension(state): Extension<Arc<Web
 #[cfg(feature = "art")]
 const NO_ART_ITEM: &str = "that banner features no 5 star the game's data rates, so its art is filed under none";
 
-/// A banner's art, as the manifest lays it out: every layer with where to fetch its file from
-/// this server, and the panel behind them. The files themselves are hsr-warp-art's own, at
-/// `/info/banners/{id}/art/{layer}`
+/// A banner's art, as the manifest lays it out: every layer with its file's address at the art's
+/// source, and the panel behind them. The files themselves are hsr-warp-art's own — content-
+/// addressed and immutable at the source, where the browser and the CDN cache them from there
 #[cfg(feature = "art")]
 async fn banner_art_handler(Path(id): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     let Some(art) = ArtCache::cache() else {
@@ -905,17 +904,22 @@ async fn banner_art_handler(Path(id): Path<u32>, Extension(state): Extension<Arc
         Ok(art) => art,
         Err((status, reason)) => return (status, reason).into_response(),
     };
-    let layers = banner
-        .layers
-        .iter()
-        .cloned()
-        .map(|layer| LayerArtJson {
-            url: format!("/info/banners/{id}/art/{}", layer.layer.name()),
-            layer,
-        })
-        .collect();
+    let mut layers = Vec::with_capacity(banner.layers.len());
+    for layer in &banner.layers {
+        let url = match art.url(&manifest, &layer.file) {
+            Ok(url) => url,
+            Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response(),
+        };
+        layers.push(LayerArtJson {
+            url,
+            layer: layer.layer,
+            canvas: layer.canvas,
+            rect: layer.rect,
+            on_screen: layer.on_screen,
+            weight: layer.weight,
+        });
+    }
     Json(BannerArtJson {
-        art_item,
         build: manifest.build().to_string(),
         layers,
         surface: banner.surface,
@@ -923,41 +927,10 @@ async fn banner_art_handler(Path(id): Path<u32>, Extension(state): Extension<Arc
     .into_response()
 }
 
-/// One layer of a banner's art, exactly as hsr-warp-art has it: the file's own bytes, under its
-/// own name, transformed by nothing. The manifest's hashes make each file's copy
-/// content-addressed, so it's cached a year and can never go stale
-#[cfg(feature = "art")]
-async fn banner_art_layer_handler(
-    Path((id, name)): Path<(u32, String)>,
-    Extension(state): Extension<Arc<WebSocketServerState>>,
-) -> axum::response::Response {
-    let Some(layer) = Layer::from_name(&name) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some(art) = ArtCache::cache() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in").into_response();
-    };
-    let art_item = match banner_art_item(&state, id).await {
-        Ok(Some(art_item)) => art_item,
-        Ok(None) => return (StatusCode::NOT_FOUND, NO_ART_ITEM).into_response(),
-        Err((status, reason)) => return (status, reason).into_response(),
-    };
-    let (manifest, banner) = match banner_art(art, art_item).await {
-        Ok(art) => art,
-        Err((status, reason)) => return (status, reason).into_response(),
-    };
-    let Some(layer_art) = banner.layer(layer) else {
-        return (StatusCode::NOT_FOUND, format!("that banner's art has no {name} layer")).into_response();
-    };
-    let bytes = match art.file(&manifest, &layer_art.file).await {
-        Ok(bytes) => bytes,
-        Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
-    };
-    art_response(&manifest, &layer_art.file, bytes)
-}
-
-/// An item's icon, exactly as hsr-warp-art has it: the file's own bytes, transformed by nothing.
-/// This is what pairs with the `item_id` the JSON history gives each pull
+/// An item's icon: a redirect to the icon's address at the art's source. An item's icon isn't
+/// enumerated in any manifest, so this route is the directory that maps an id to a link — and a
+/// redirect is transparent to the `<img>` that consumes it. This is what pairs with the `item_id`
+/// the JSON history gives each pull
 #[cfg(feature = "art")]
 async fn item_icon_handler(Path(item): Path<u32>) -> axum::response::Response {
     let Some(art) = ArtCache::cache() else {
@@ -970,31 +943,19 @@ async fn item_icon_handler(Path(item): Path<u32>) -> axum::response::Response {
     let Some(file) = manifest.item_icon(item) else {
         return (StatusCode::NOT_FOUND, "the art has no icon for that item").into_response();
     };
-    let bytes = match art.file(&manifest, file).await {
-        Ok(bytes) => bytes,
-        Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+    let url = match art.url(&manifest, file) {
+        Ok(url) => url,
+        Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response(),
     };
-    art_response(&manifest, file, bytes)
-}
-
-/// An art file's bytes, exactly as hsr-warp-art has them, under headers that keep a cached copy
-/// from ever going stale: the manifest's hashes make each file's copy content-addressed, so a
-/// year of caching is safe. Nothing is converted: the file's own extension says what it is, and
-/// hsr-warp-art's files are all JPEG XL
-#[cfg(feature = "art")]
-fn art_response(manifest: &Manifest, file: &str, bytes: Vec<u8>) -> axum::response::Response {
-    let content_type = if file.ends_with(".jxl") {
-        "image/jxl"
-    } else {
-        "application/octet-stream"
+    let location = match HeaderValue::from_str(&url) {
+        Ok(location) => location,
+        Err(err) => return (StatusCode::BAD_GATEWAY, format!("the icon's address at the art's source isn't usable: {err}")).into_response(),
     };
-    let etag = HeaderValue::from_str(&format!("\"{}\"", manifest.version(file))).expect("a version is hex or a build");
     Response::builder()
-        .header(header::ETAG, etag)
-        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-        .header(header::CONTENT_TYPE, content_type)
-        .body(axum::body::Body::from(bytes))
-        .expect("those headers are all valid")
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, location)
+        .body(axum::body::Body::from(""))
+        .expect("a location is a valid header value")
         .into_response()
 }
 
@@ -1026,8 +987,6 @@ async fn banner_art(art: &ArtCache, art_item: u32) -> Result<(Arc<Manifest>, Ban
 #[cfg(feature = "art")]
 #[derive(Serialize)]
 struct BannerArtJson {
-    /// The item the art is filed under, as `/info/banners/{id}`'s `art_item` has it
-    art_item: u32,
     /// The game build the art is from
     build: String,
     layers: Vec<LayerArtJson>,
@@ -1035,15 +994,20 @@ struct BannerArtJson {
     surface: Option<Surface>,
 }
 
-/// One layer of a banner's art, with where to fetch its file from this server
+/// One layer of a banner's art, with its file's address at the art's source: the layer's own
+/// placement on the canvas and the figure's weight on it, and nothing that duplicates the address
 #[cfg(feature = "art")]
 #[derive(Serialize)]
 struct LayerArtJson {
     url: String,
-    /// What the manifest has of the layer: its placement on the canvas and where the figure's
-    /// weight sits on it
-    #[serde(flatten)]
-    layer: LayerArt,
+    layer: Layer,
+    /// The canvas the banner's layers are cut from
+    canvas: [f32; 2],
+    /// This layer's piece of it: x, y, width, height from the top left
+    rect: [f32; 4],
+    /// Where the game draws the canvas on its 1920x1080 reference screen
+    on_screen: Option<[f32; 4]>,
+    weight: Option<Weight>,
 }
 
 async fn send_serialized_message<T: Serialize>(sender: &mut SplitSink<WebSocket, Message>, message: T) -> Result<(), Box<dyn Error>> {
@@ -1320,6 +1284,16 @@ mod tests {
         let (manifest, banner) = banner_art(&art, art_item).await.expect("the art has the banner");
         assert_eq!(manifest.build(), "20261029-0524");
         assert_eq!(banner.layers[0].file, format!("characters/{five}/avatar.jxl"));
+        // The layers are linked to at their source, not served from here: a folder source has
+        // files to read, but no URL to link to
+        assert!(art.url(&manifest, &banner.layers[0].file).is_err());
+        let url_art = ArtCache::new(Source::Url("https://example.com/art".into()), dir.join("cache"));
+        // A URL source's files are addressed at it, versioned by the manifest's hash of them —
+        // or the build, when it has none
+        assert_eq!(
+            url_art.url(&manifest, &banner.layers[0].file).unwrap(),
+            format!("https://example.com/art/characters/{five}/avatar.jxl?v=20261029-0524")
+        );
         // An item no art was made for has none
         let (status, _) = banner_art(&art, art_item + 1).await.unwrap_err();
         assert_eq!(status, StatusCode::NOT_FOUND);
