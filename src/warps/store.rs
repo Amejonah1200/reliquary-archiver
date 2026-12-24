@@ -185,12 +185,18 @@ pub struct AccountState {
     pub last_error: Option<String>,
 }
 
-/// What the database holds of an account: how many pulls of the warp types this version knows it
-/// has, when the newest was made, and when anything else was received of it — a sync, a saved
-/// export, a key
+/// What the database holds of an account: who plays it, how many pulls of the warp types this
+/// version knows it has, when the newest was made, and when anything else was received of it — a
+/// sync, a saved export, a key
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeldAccount {
     pub uid: u32,
+    /// Who plays it, as its last login says; null until a login has been seen
+    pub nickname: Option<String>,
+    pub level: Option<u32>,
+    pub world_level: Option<u32>,
+    /// The path it plays, as its last export says
+    pub trailblazer: Option<String>,
     pub pulls: usize,
     pub newest_pull: Option<Timestamp>,
     pub last_sync: Option<Timestamp>,
@@ -298,6 +304,10 @@ impl Store {
         let mut statement = self.conn.prepare(&format!(
             "WITH uids AS (SELECT uid FROM pulls UNION SELECT uid FROM accounts UNION SELECT uid FROM authkeys)
              SELECT u.uid,
+                    a.nickname,
+                    a.level,
+                    a.world_level,
+                    a.trailblazer,
                     (SELECT COUNT(*) FROM pulls WHERE uid = u.uid AND pool IN ({placeholders})) AS pulls,
                     (SELECT MAX(time) FROM pulls WHERE uid = u.uid AND pool IN ({placeholders})) AS newest_pull,
                     a.last_sync,
@@ -314,11 +324,15 @@ impl Store {
             .query_map(rusqlite::params_from_iter(args), |row| {
                 Ok(HeldAccount {
                     uid: row.get(0)?,
-                    pulls: row.get::<_, i64>(1)? as usize,
-                    newest_pull: row.get::<_, Option<i64>>(2)?.map(from_second),
-                    last_sync: row.get::<_, Option<i64>>(3)?.map(from_second),
-                    last_export: row.get::<_, Option<i64>>(4)?.map(from_second),
-                    key_obtained_at: row.get::<_, Option<i64>>(5)?.map(from_second),
+                    nickname: row.get(1)?,
+                    level: row.get(2)?,
+                    world_level: row.get(3)?,
+                    trailblazer: row.get(4)?,
+                    pulls: row.get::<_, i64>(5)? as usize,
+                    newest_pull: row.get::<_, Option<i64>>(6)?.map(from_second),
+                    last_sync: row.get::<_, Option<i64>>(7)?.map(from_second),
+                    last_export: row.get::<_, Option<i64>>(8)?.map(from_second),
+                    key_obtained_at: row.get::<_, Option<i64>>(9)?.map(from_second),
                 })
             })?
             .collect()

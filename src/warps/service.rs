@@ -1223,11 +1223,17 @@ fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
     })
 }
 
-/// An account as `GET /accounts` serves it: which account the archiver holds, how much of its
-/// history it has, and how fresh it is
+/// An account as `GET /accounts` serves it: which account the archiver holds, who plays it, how
+/// much of its history it has, and how fresh it is
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AccountJson {
     pub uid: u32,
+    /// Who plays it, as its last login says; null until a login has been seen
+    pub nickname: Option<String>,
+    pub level: Option<u32>,
+    pub world_level: Option<u32>,
+    /// The path it plays, as its last export says
+    pub trailblazer: Option<String>,
     /// How many pulls the archiver holds for the account
     pub pulls: usize,
     /// When its newest pull was made; null for an account with no pulls
@@ -1250,11 +1256,18 @@ pub fn accounts_json(store: &Store) -> rusqlite::Result<Vec<AccountJson>> {
     });
     Ok(held
         .into_iter()
-        .map(|held| AccountJson {
-            uid: held.uid,
-            pulls: held.pulls,
-            newest_pull: held.newest_pull,
-            last_seen: held.last_seen(),
+        .map(|held| {
+            let last_seen = held.last_seen();
+            AccountJson {
+                uid: held.uid,
+                nickname: held.nickname,
+                level: held.level,
+                world_level: held.world_level,
+                trailblazer: held.trailblazer,
+                pulls: held.pulls,
+                newest_pull: held.newest_pull,
+                last_seen,
+            }
         })
         .collect())
 }
@@ -1998,6 +2011,17 @@ mod tests {
                 crate::warps::from_second(3000),
             )
             .unwrap();
+        // A login makes the account's identity known to the list
+        store
+            .set_account_info(
+                UID,
+                &fribbels::AccountInfo {
+                    nickname: "Amejonah".into(),
+                    level: 65,
+                    world_level: 6,
+                },
+            )
+            .unwrap();
 
         let accounts = accounts_json(&store).unwrap();
         // Those with pulls first, the newest pull's first; the key-known account last
@@ -2006,6 +2030,17 @@ mod tests {
             UID,
             UID + 2
         ]);
+        // The identity fields ride along, null where nothing has said them
+        assert_eq!(
+            (
+                accounts[1].nickname.as_deref(),
+                accounts[1].level,
+                accounts[1].world_level,
+                accounts[1].trailblazer.as_deref(),
+            ),
+            (Some("Amejonah"), Some(65), Some(6), None)
+        );
+        assert_eq!(accounts[0].nickname, None);
         assert_eq!(
             (accounts[0].pulls, accounts[0].newest_pull, accounts[0].last_seen),
             (1, Some(crate::warps::from_second(2000)), Some(crate::warps::from_second(2000)))
@@ -2018,6 +2053,8 @@ mod tests {
         assert_eq!(json[0]["uid"], serde_json::json!(UID + 1));
         assert_eq!(json[0]["newest_pull"], serde_json::json!("1970-01-01T00:33:20Z"));
         assert_eq!(json[2]["newest_pull"], serde_json::Value::Null);
+        assert_eq!(json[1]["nickname"], serde_json::json!("Amejonah"));
+        assert_eq!(json[0]["nickname"], serde_json::Value::Null);
     }
 
     #[test]
