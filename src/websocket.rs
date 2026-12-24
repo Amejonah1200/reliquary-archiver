@@ -220,8 +220,8 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}/export", get(export_handler))
         .route("/accounts/{uid}/inventory", get(inventory_handler))
         .route("/accounts/{uid}/gacha", get(gacha_handler))
-        .route("/accounts/{uid}/pulls", get(pulls_json_handler).post(pulls_upload_handler))
-        .route("/accounts/{uid}/pulls/csv", get(pulls_download_handler))
+        .route("/accounts/{uid}/gacha/pulls", get(pulls_json_handler).post(pulls_upload_handler))
+        .route("/accounts/{uid}/gacha/pulls/csv", get(pulls_download_handler))
         .route("/accounts/{uid}/summary", get(summary_download_handler))
         .route("/info/banners", get(banners_handler))
         .route("/info/banners/{id}", get(banner_handler));
@@ -563,7 +563,7 @@ async fn pulls_upload_handler(
     }
 }
 
-/// What a `GET /accounts/{uid}/pulls` request may ask to narrow the history by
+/// What a `GET /accounts/{uid}/gacha/pulls` request may ask to narrow the history by
 #[cfg(feature = "warps")]
 #[derive(Deserialize)]
 struct PullQuery {
@@ -576,7 +576,8 @@ struct PullQuery {
     /// At most this many, the newest
     limit: Option<usize>,
     /// Only the pulls still waiting for their id (`unconfirmed`), only those the history has
-    /// (`confirmed`), or both, comma separated in any order; both by default
+    /// (`confirmed`), only those a correction is pinned to (`corrected`), comma separated in any
+    /// order; all by default
     only: Option<String>,
 }
 
@@ -589,34 +590,49 @@ enum Confirmation {
     Confirmed,
 }
 
-/// What `only` asked for: `unconfirmed`, `confirmed`, or both. An empty list, like no list at
-/// all, asks for both
+/// What `only` asked for: which confirmation states, and whether only the corrected
 #[cfg(feature = "warps")]
-fn confirmation(only: Option<&str>) -> Result<Confirmation, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Only {
+    confirmation: Confirmation,
+    corrected: bool,
+}
+
+/// What `only` asked for: `unconfirmed`, `confirmed` and `corrected`, comma separated in any
+/// order. An empty list, like no list at all, asks for both confirmation states and every pull;
+/// `corrected` narrows to the pulls a correction is pinned to, and combines with the rest
+#[cfg(feature = "warps")]
+fn only_filter(only: Option<&str>) -> Result<Only, String> {
     let mut unconfirmed = false;
     let mut confirmed = false;
+    let mut corrected = false;
     for part in only.unwrap_or_default().split(',').map(str::trim) {
         match part.to_ascii_lowercase().as_str() {
             "" => {}
             "unconfirmed" => unconfirmed = true,
             "confirmed" => confirmed = true,
-            other => return Err(format!("'{other}' isn't unconfirmed or confirmed")),
+            "corrected" => corrected = true,
+            other => return Err(format!("'{other}' isn't unconfirmed, confirmed or corrected")),
         }
     }
-    Ok(match (unconfirmed, confirmed) {
-        (true, true) | (false, false) => Confirmation::Both,
-        (true, false) => Confirmation::Unconfirmed,
-        (false, true) => Confirmation::Confirmed,
+    Ok(Only {
+        confirmation: match (unconfirmed, confirmed) {
+            (true, true) | (false, false) => Confirmation::Both,
+            (true, false) => Confirmation::Unconfirmed,
+            (false, true) => Confirmation::Confirmed,
+        },
+        corrected,
     })
 }
 
 /// The records the query keeps: of its pool, banner and time, the newest `limit` of those, and of
-/// those only the unconfirmed or confirmed as `only` asks. `Err` for a `since` that isn't a time
-/// or an `only` that's neither. The outcomes are worked out over the whole history before this, so
-/// what a pull turned out to be doesn't change with what's asked for
+/// those only the unconfirmed, confirmed or corrected as `only` asks. `Err` for a `since` that
+/// isn't a time or an `only` that isn't one of those. The outcomes and the pity are worked out
+/// over the whole history before this, so what a pull turned out to be doesn't change with what's
+/// asked for
 #[cfg(feature = "warps")]
 fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Result<Vec<PullJson>, String> {
-    let confirmation = confirmation(query.only.as_deref())?;
+    let only = only_filter(query.only.as_deref())?;
     let since = match query.since.as_deref() {
         Some(text) => {
             let time = text
@@ -635,11 +651,12 @@ fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Result<Vec<PullJson>, 
             query.gacha_type.is_none_or(|gacha_type| record.gacha_type == gacha_type)
                 && query.gacha_id.is_none_or(|gacha_id| record.gacha_id == gacha_id)
                 && since.as_deref().is_none_or(|since| record.time.as_str() >= since)
-                && match confirmation {
+                && match only.confirmation {
                     Confirmation::Both => true,
                     Confirmation::Unconfirmed => record.id.is_none(),
                     Confirmation::Confirmed => record.id.is_some(),
                 }
+                && (!only.corrected || record.corrected)
         })
         .collect();
     if let Some(limit) = query.limit {
@@ -649,9 +666,9 @@ fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Result<Vec<PullJson>, 
     Ok(kept)
 }
 
-/// The account's pulls as JSON: the same records the CSV export writes, with `id` a string, so
-/// the 19-digit ids keep their last digits in JavaScript. The query narrows them by pool, banner,
-/// time, size and which are confirmed
+/// The account's pulls as JSON: pure ids plus the facts only the server can compute — the
+/// outcome, the pity, the row and whether a correction is pinned to the pull. The query narrows
+/// them by pool, banner, time, size, which are confirmed and which are corrected
 #[cfg(feature = "warps")]
 async fn pulls_json_handler(
     Path(uid): Path<u32>,
@@ -1022,15 +1039,15 @@ mod tests {
             id: Some("1700000000000000067".into()),
             uid: 801234567,
             gacha_type,
-            pool: "Character",
             gacha_id,
             item_id: 20000,
-            name: String::new(),
-            rarity: 3,
             time: time.to_string(),
             request_no: None,
             batch_index: 0,
+            pity: 1,
+            row: Some(1),
             result: None,
+            corrected: false,
         }
     }
 
@@ -1080,16 +1097,20 @@ mod tests {
     }
 
     #[test]
-    fn the_history_query_narrows_by_which_pulls_are_confirmed() {
+    fn the_history_query_narrows_by_which_pulls_are_confirmed_and_corrected() {
         let records = vec![
             record(11, 2142, "2023-11-14T22:13:20Z"),
             PullJson {
                 id: None,
                 ..record(11, 2142, "2023-11-14T22:14:20Z")
             },
-            record(12, 3142, "2023-11-14T22:15:20Z"),
+            PullJson {
+                corrected: true,
+                ..record(12, 3142, "2023-11-14T22:15:20Z")
+            },
             PullJson {
                 id: None,
+                corrected: true,
                 ..record(12, 3142, "2023-11-14T22:16:20Z")
             },
         ];
@@ -1111,7 +1132,13 @@ mod tests {
         // Only the ones the history has
         let kept = narrowed(records.clone(), &query(Some("confirmed"))).unwrap();
         assert_eq!(times(kept), ["2023-11-14T22:13:20Z", "2023-11-14T22:15:20Z"]);
-        // Neither is refused
+        // Only the ones a correction is pinned to
+        let kept = narrowed(records.clone(), &query(Some("corrected"))).unwrap();
+        assert_eq!(times(kept), ["2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
+        // The corrected ones combine with the confirmation states
+        let kept = narrowed(records.clone(), &query(Some("unconfirmed,corrected"))).unwrap();
+        assert_eq!(times(kept), ["2023-11-14T22:16:20Z"]);
+        // None of those is refused
         assert!(narrowed(records, &query(Some("maybe"))).is_err());
     }
 

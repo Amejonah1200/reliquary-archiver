@@ -31,7 +31,7 @@ use super::api::{self, ApiError, Client, HistoryKey};
 pub use super::notice::Notice;
 use super::reconcile::{LiveKey, group_live, group_requests};
 use super::srs::{self, Profile};
-use super::stats::{Correction, Corrections, Outcome, Place, PoolStats, RecentPull, pool_stats, recorded_outcomes};
+use super::stats::{Correction, Corrections, Outcome, Place, PoolStats, RecentPull, RecordedPull, pool_stats, recorded_outcomes, recorded_pulls};
 use super::store::{AccountState, HeldAccount, KeyOrigin, Store, StoredBanner, StoredKey};
 use super::{Pool, Pull, Sources, csv, hour_of, shift};
 use crate::accounts::Captured;
@@ -282,9 +282,9 @@ type Report = Arc<dyn Fn(Update) + Send + Sync>;
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event")]
 pub enum WarpEvent {
-    /// Live pulls the history confirmed, rewritten records as `GET /accounts/{uid}/pulls` serves
-    /// them — or, when a correction lands and moves pity around, the account's whole history,
-    /// which the correction reaches into
+    /// Live pulls the history confirmed, rewritten records as `GET /accounts/{uid}/gacha/pulls`
+    /// serves them — or, when a correction lands and moves pity around, the account's whole
+    /// history, which the correction reaches into
     PullsConfirmed { uid: u32, pulls: Vec<PullJson> },
 }
 
@@ -1000,7 +1000,7 @@ impl Worker {
 
     /// The account's pulls as the JSON history serves them, of those whose id is in `ids`, or the
     /// whole history when `ids` is empty. Outcomes are worked out over the whole history either
-    /// way, so a record is the one `GET /accounts/{uid}/pulls` serves for that pull
+    /// way, so a record is the one `GET /accounts/{uid}/gacha/pulls` serves for that pull
     async fn pulls_json(&self, uid: u32, ids: &[i64]) -> Vec<PullJson> {
         let store = self.store.lock().await;
         let mut pulls = match store.pulls(uid) {
@@ -1079,46 +1079,57 @@ pub async fn export_csv_from_pulls<AW: AsyncWrite + std::marker::Unpin>(
     path.flush().await
 }
 
-/// One pull as the JSON history serves it: the CSV's columns, with `id` a string — pull ids are
-/// 19-digit numbers that lose their last digits as a JavaScript number — `null` where the CSV has
-/// an empty field, and `time` an RFC 3339 time in UTC, as the CSV writes it
+/// One pull as the JSON history serves it: pure ids plus the facts only the server can compute —
+/// the outcome, the pity the pull was made at, the row corrections are pinned to, and whether a
+/// correction is pinned to it. The pool, the item's name and rarity come off: clients resolve them
+/// from `gacha_type` and `item_id` and the game data they bundle. `id` is a string: pull ids are
+/// 19-digit numbers that lose their last digits as a JavaScript number, and `time` an RFC 3339
+/// time in UTC
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PullJson {
     pub id: Option<String>,
     pub uid: u32,
+    /// The game's warp type number, as the history numbers it
     pub gacha_type: u32,
-    pub pool: &'static str,
     pub gacha_id: u32,
     pub item_id: u32,
-    pub name: String,
-    pub rarity: u8,
     pub time: String,
     pub request_no: Option<u32>,
     pub batch_index: u8,
+    /// The pity counter the pull was made at: the 4 star counter for a 4 star, the 5 star counter
+    /// otherwise
+    pub pity: u32,
+    /// The pull's database rowid, what corrections are pinned to — even for a pull the game's
+    /// history doesn't have yet, whose id is still null
+    pub row: Option<i64>,
     /// `won`, `lost` or `guaranteed`, `None` when that isn't known from a record of the banner
     pub result: Option<&'static str>,
+    /// Whether a correction is pinned to this pull, at or after its row, so the pity and outcome
+    /// are the user's. The corrected values are baked into `pity` and `result`; the flag says
+    /// *that* these numbers are user-set
+    pub corrected: bool,
 }
 
 impl PullJson {
-    fn from(pull: &Pull, outcome: &Outcome, name: impl Fn(u32) -> Option<String>) -> Self {
+    fn from(pull: &Pull, record: &RecordedPull) -> Self {
         Self {
             id: pull.id.map(|id| id.to_string()),
             uid: pull.uid,
             gacha_type: pull.pool.gacha_type(),
-            pool: pull.pool.label(),
             gacha_id: pull.gacha_id,
             item_id: pull.item_id,
-            name: name(pull.item_id).unwrap_or_default(),
-            rarity: pull.rarity,
             time: pull.time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
             request_no: pull.request_no,
             batch_index: pull.batch_index,
-            result: match outcome {
+            pity: record.pity,
+            row: pull.row,
+            result: match record.outcome {
                 Outcome::Won => Some("won"),
                 Outcome::Lost => Some("lost"),
                 Outcome::Guaranteed => Some("guaranteed"),
                 _ => None,
             },
+            corrected: record.corrected,
         }
     }
 }
@@ -1137,12 +1148,8 @@ pub fn json_from_pulls(store: &Store, uid: u32, pulls: &mut [Pull]) -> Vec<PullJ
         warn!(%e, "couldn't read the corrections, serving without them");
         Default::default()
     });
-    let outcomes = recorded_outcomes(pulls, &rate_ups, &corrections, complete, |item| db.warp_item_rarity(item));
-    pulls
-        .iter()
-        .zip(&outcomes)
-        .map(|(pull, outcome)| PullJson::from(pull, outcome, |item| db.warp_item_name(item)))
-        .collect()
+    let records = recorded_pulls(pulls, &rate_ups, &corrections, complete, |item| db.warp_item_rarity(item));
+    pulls.iter().zip(&records).map(|(pull, record)| PullJson::from(pull, record)).collect()
 }
 
 /// An item a banner features or gives, as `/info/banners` serves it: its id, and the name and
@@ -1846,7 +1853,7 @@ mod tests {
             WarpEvent::PullsConfirmed { uid, pulls } => {
                 assert_eq!(uid, UID);
                 assert_eq!(pulls.len(), 1);
-                // The record as GET /accounts/{uid}/pulls serves it, id and all
+                // The record as GET /accounts/{uid}/gacha/pulls serves it, id and all
                 assert_eq!(pulls[0].id.as_deref(), Some("1700000000000000067"));
                 assert_eq!(pulls[0].time, "2023-11-14T22:13:20Z");
                 // The fields confirmation never rewrites stay put
@@ -1977,10 +1984,13 @@ mod tests {
         assert_eq!(json["time"], serde_json::json!("2023-11-14T22:13:20Z"));
         assert_eq!(json["uid"], serde_json::json!(UID));
         assert_eq!(json["gacha_type"], serde_json::json!(11));
-        assert_eq!(json["pool"], serde_json::json!("Character"));
         assert_eq!(json["gacha_id"], serde_json::json!(2142));
         assert_eq!(json["item_id"], serde_json::json!(1006));
-        assert_eq!(json["rarity"], serde_json::json!(5));
+        // The pity the pull was made at, the row corrections are pinned to, and that no
+        // correction is pinned to it
+        assert_eq!(json["pity"], serde_json::json!(1));
+        assert_eq!(json["row"], serde_json::json!(1));
+        assert_eq!(json["corrected"], serde_json::json!(false));
         // Nothing is known of the banner's rate ups, so there's no outcome
         assert_eq!(json["result"], serde_json::Value::Null);
         assert_eq!(json["request_no"], serde_json::Value::Null);
@@ -1994,23 +2004,25 @@ mod tests {
             id: Some("1700000000000000067".into()),
             uid,
             gacha_type: 11,
-            pool: "Character",
             gacha_id: 2142,
             item_id: 1006,
-            name: String::new(),
-            rarity: 5,
             time: "2023-11-14T22:13:20Z".into(),
             request_no: Some(1577),
             batch_index: 0,
+            pity: 63,
+            row: Some(412),
             result: None,
+            corrected: true,
         }];
         let event = WarpEvent::PullsConfirmed { uid, pulls };
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["event"], serde_json::json!("PullsConfirmed"));
         assert_eq!(json["uid"], serde_json::json!(uid));
-        // The pulls are the records GET /accounts/{uid}/pulls serves, id and all
+        // The pulls are the records GET /accounts/{uid}/gacha/pulls serves, id and all
         assert_eq!(json["pulls"][0]["id"], serde_json::json!("1700000000000000067"));
         assert_eq!(json["pulls"][0]["request_no"], serde_json::json!(1577));
+        assert_eq!(json["pulls"][0]["row"], serde_json::json!(412));
+        assert_eq!(json["pulls"][0]["corrected"], serde_json::json!(true));
     }
 
     #[test]
