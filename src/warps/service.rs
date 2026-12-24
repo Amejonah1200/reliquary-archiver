@@ -362,6 +362,27 @@ impl WarpService {
         self.events.subscribe()
     }
 
+    /// Pins a correction to the account's record — an empty one removes the correction there —
+    /// and tells `/ws` clients the account's whole history, which the correction moves
+    pub async fn correct(&self, uid: u32, pool: Pool, anchor: i64, place: Place, correction: &Correction) -> rusqlite::Result<()> {
+        self.store.lock().await.set_correction(uid, pool, anchor, place, correction)?;
+        let pulls = {
+            let store = self.store.lock().await;
+            let mut pulls = match store.pulls(uid) {
+                Ok(pulls) => pulls,
+                Err(e) => {
+                    warn!(%e, uid, "couldn't read the pulls back to tell of the correction");
+                    return Ok(());
+                }
+            };
+            json_from_pulls(&store, uid, &mut pulls)
+        };
+        if !pulls.is_empty() {
+            let _ = self.events.send(WarpEvent::PullsConfirmed { uid, pulls });
+        }
+        Ok(())
+    }
+
     /// Queues the command, and returns the job [`Update::Busy`] tells of it by
     pub fn send(&self, command: Command) -> Job {
         let job = self.sent.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2504,5 +2525,55 @@ mod tests {
         assert!(character.starts_unknown);
         assert_eq!(character.carried_in, None);
         assert_eq!(character.avg_pity5, Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn a_correction_is_kept_and_told_of() {
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-correct-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts");
+        let row = {
+            let mut store = service.store.lock().await;
+            store
+                .merge_history(
+                    UID,
+                    &[Pull {
+                        id: Some(1_700_000_000_000_000_067),
+                        uid: UID,
+                        pool: Pool::Character,
+                        gacha_id: 2142,
+                        item_id: 1006,
+                        rarity: 5,
+                        time: crate::warps::from_second(1_700_000_000),
+                        request_no: None,
+                        batch_index: 0,
+                        sources: Sources::API,
+                        row: None,
+                    }],
+                    Sources::API,
+                )
+                .unwrap();
+            store.pulls(UID).unwrap()[0].row.unwrap()
+        };
+        let mut events = service.subscribe();
+
+        // The correction is kept, and the /ws clients hear the whole history it moves
+        service
+            .correct(UID, Pool::Character, row, Place::After, &Correction { pity5: Some(50), ..Default::default() })
+            .await
+            .unwrap();
+        let WarpEvent::PullsConfirmed { uid, pulls } = events.recv().await.expect("the correction is told of");
+        assert_eq!(uid, UID);
+        assert_eq!(pulls.len(), 1);
+        assert!(pulls[0].corrected);
+
+        // An empty correction removes it, and says so
+        service.correct(UID, Pool::Character, row, Place::After, &Correction::default()).await.unwrap();
+        let WarpEvent::PullsConfirmed { pulls, .. } = events.recv().await.expect("the removal is told of");
+        assert!(!pulls[0].corrected);
+
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

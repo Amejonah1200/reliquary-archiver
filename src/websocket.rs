@@ -8,7 +8,7 @@ use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path, Query};
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::{BoxError, Extension, Json, Router};
 use futures::io::Cursor;
 use futures::sink::SinkExt;
@@ -30,12 +30,14 @@ use tracing::{debug, error, info, warn};
 use crate::accounts::{Captured, SharedManager};
 #[cfg(feature = "art")]
 use crate::warps::art::{ArtCache, BannerArt, Layer, LayerArt, Manifest, Surface};
+use crate::warps::item;
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
 use crate::warps::service::{
     GachaStandingJson, PullJson, WarpEvent, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls,
     gacha_json, gacha_stats_json, json_from_pulls, summary,
 };
-use crate::warps::item;
+use crate::warps::stats::{Correction, Outcome, Place};
+use crate::warps::Pool;
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -221,6 +223,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}/inventory", get(inventory_handler))
         .route("/accounts/{uid}/gacha", get(gacha_handler))
         .route("/accounts/{uid}/gacha/stats", get(gacha_stats_handler))
+        .route("/accounts/{uid}/gacha/corrections", put(corrections_handler))
         .route("/accounts/{uid}/gacha/pulls", get(pulls_json_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/gacha/pulls/csv", get(pulls_download_handler))
         .route("/accounts/{uid}/summary", get(summary_download_handler))
@@ -472,20 +475,26 @@ struct GachaJson {
 /// 404s — an account with no warps on record stands at nothing, which is an answer
 #[cfg(feature = "warps")]
 async fn gacha_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    match gacha_answer(&state, uid).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err((code, reason)) => (code, reason).into_response(),
+    }
+}
+
+/// The account's `/gacha` answer: its standing and the resources warps are bought with, served
+/// together so a warp planner's need stands alone
+#[cfg(feature = "warps")]
+async fn gacha_answer(state: &WebSocketServerState, uid: u32) -> Result<GachaJson, (StatusCode, String)> {
     let standing = {
         let Some(service) = &state.warp_service else { todo!() };
         let store = service.store.lock().await;
-        match gacha_json(&store, uid, Timestamp::now()) {
-            Ok(standing) => standing,
-            Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-        }
+        gacha_json(&store, uid, Timestamp::now()).map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
     };
-    let funds = match holdings(&state, uid).await {
-        Ok(Some(holdings)) => Some(holdings),
-        Ok(None) => None,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    let holdings = match holdings(state, uid).await {
+        Ok(holdings) => holdings,
+        Err(err) => return Err((StatusCode::INTERNAL_SERVER_ERROR, err)),
     };
-    let (funds, pass_tickets, starlight) = match funds {
+    let (funds, pass_tickets, starlight) = match holdings {
         Some(holdings) => (
             holdings.funds,
             bag_count(&holdings.materials, item::SPECIAL_PASS),
@@ -493,14 +502,13 @@ async fn gacha_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<Web
         ),
         None => (GachaFunds::default(), 0, 0),
     };
-    Json(GachaJson {
+    Ok(GachaJson {
         uid,
         funds,
         pass_tickets,
         starlight,
         standing,
     })
-    .into_response()
 }
 
 /// What the record says: each pool's average pity, 50/50 record, carried-in counters and whether
@@ -513,6 +521,89 @@ async fn gacha_stats_handler(Path(uid): Path<u32>, Extension(state): Extension<A
     match gacha_stats_json(&store, uid) {
         Ok(stats) => Json(stats).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// What a `PUT /accounts/{uid}/gacha/corrections` request says: the correction to pin to the
+/// pull in row `anchor` of the pool — or, when every field of it is null, the one to remove from
+/// there
+#[cfg(feature = "warps")]
+#[derive(Deserialize)]
+struct CorrectionRequest {
+    /// The game's warp type number, as the history numbers it
+    gacha_type: u32,
+    /// The pull's row, as `/gacha/pulls` serves it; `0` for before the pool's first pull
+    anchor: i64,
+    /// `"at"` the pull or `"after"` it
+    place: PlaceRequest,
+    /// The 5 and 4 star counters: at the pull, the pity it came at; after it, the pity so far
+    pity5: Option<u32>,
+    pity4: Option<u32>,
+    /// After the pull: whether the next 5 (4) star is guaranteed to be featured
+    guarantee5: Option<bool>,
+    guarantee4: Option<bool>,
+    /// At a 4 or 5 star: how its 50/50 went
+    outcome: Option<OutcomeRequest>,
+}
+
+/// Where a correction sits against the pull it's pinned to
+#[cfg(feature = "warps")]
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PlaceRequest {
+    /// What the pull itself came at: its pity, and how its 50/50 went
+    At,
+    /// The counters once the pull was made, which the pulls after it count on from
+    After,
+}
+
+/// How a 50/50 went, in the words the record serves it
+#[cfg(feature = "warps")]
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OutcomeRequest {
+    Won,
+    Lost,
+    Guaranteed,
+}
+
+/// Pins a correction to the record: to the pull in row `anchor` of the pool, or, `0` for anchor,
+/// to before the pool's first pull. An all-null correction removes the one there, exactly like
+/// the command. The answer is the account's `/gacha` answer, since a correction moves pity around
+#[cfg(feature = "warps")]
+async fn corrections_handler(
+    Path(uid): Path<u32>,
+    Extension(state): Extension<Arc<WebSocketServerState>>,
+    Json(request): Json<CorrectionRequest>,
+) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    let Some(pool) = Pool::from_gacha_type(request.gacha_type) else {
+        return (StatusCode::BAD_REQUEST, format!("{} isn't a warp type", request.gacha_type)).into_response();
+    };
+    if request.anchor < 0 {
+        return (StatusCode::BAD_REQUEST, "a correction is pinned to a pull's row, or 0 for before the pool's first pull").into_response();
+    }
+    let correction = Correction {
+        pity5: request.pity5,
+        pity4: request.pity4,
+        guarantee5: request.guarantee5,
+        guarantee4: request.guarantee4,
+        outcome: request.outcome.map(|outcome| match outcome {
+            OutcomeRequest::Won => Outcome::Won,
+            OutcomeRequest::Lost => Outcome::Lost,
+            OutcomeRequest::Guaranteed => Outcome::Guaranteed,
+        }),
+    };
+    let place = match request.place {
+        PlaceRequest::At => Place::At,
+        PlaceRequest::After => Place::After,
+    };
+    if let Err(e) = service.correct(uid, pool, request.anchor, place, &correction).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    match gacha_answer(&state, uid).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err((code, reason)) => (code, reason).into_response(),
     }
 }
 
@@ -1432,6 +1523,84 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn a_correction_is_kept_and_the_answer_is_the_updated_gacha() {
+        use crate::accounts::MultiAccountManager;
+        use crate::warps::{Pool, Pull, Sources};
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-corrections-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        let row = {
+            let mut store = service.store.lock().await;
+            store
+                .merge_history(
+                    UID,
+                    &[Pull {
+                        id: Some(1_700_000_000_000_000_067),
+                        uid: UID,
+                        pool: Pool::Character,
+                        gacha_id: 2142,
+                        item_id: 1006,
+                        rarity: 5,
+                        time: crate::warps::from_second(1_700_000_000),
+                        request_no: None,
+                        batch_index: 0,
+                        sources: Sources::API,
+                        row: None,
+                    }],
+                    Sources::API,
+                )
+                .unwrap();
+            store.pulls(UID).unwrap()[0].row.unwrap()
+        };
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+        let corrections = format!("/accounts/{UID}/gacha/corrections");
+        let pulls = format!("/accounts/{UID}/gacha/pulls");
+
+        // The counters after the 5 star are said to be 50, and the answer is the updated /gacha
+        let body = format!(r#"{{"gacha_type": 11, "anchor": {row}, "place": "after", "pity5": 50}}"#);
+        let (headers, body) = put(port, &corrections, &body).await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["uid"], serde_json::json!(UID));
+        assert_eq!(body["pools"][0]["pity5"], serde_json::json!(50));
+
+        // The pull's record says a correction is pinned to it; the pull itself was still made at
+        // its own pity
+        let (_, body) = fetch(port, &pulls, "").await;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body[0]["corrected"], serde_json::json!(true));
+        assert_eq!(body[0]["pity"], serde_json::json!(1));
+
+        // An all-null correction removes it, and the standing counts from the pulls again
+        let body = format!(r#"{{"gacha_type": 11, "anchor": {row}, "place": "after"}}"#);
+        let (headers, body) = put(port, &corrections, &body).await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["pools"][0]["pity5"], serde_json::json!(0));
+        let (_, body) = fetch(port, &pulls, "").await;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body[0]["corrected"], serde_json::json!(false));
+
+        // A warp type the game doesn't number is refused
+        let (headers, _) = put(port, &corrections, r#"{"gacha_type": 99, "anchor": 0, "place": "after"}"#).await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn the_answers_are_compressed_only_for_the_clients_that_accept_them() {
@@ -1482,6 +1651,29 @@ mod tests {
             request.push_str("\r\n");
         }
         request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let head = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the response has no headers");
+        let headers = String::from_utf8_lossy(&response[..head]).to_lowercase();
+        (headers, response[head + 4..].to_vec())
+    }
+
+    /// One PUT of `body` to the server's `path`, answering with the response's headers,
+    /// lowercased, and its body
+    async fn put(port: u16, path: &str, body: &str) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut request = format!(
+            "PUT {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        request.push_str(body);
         stream.write_all(request.as_bytes()).await.unwrap();
 
         let mut response = Vec::new();
