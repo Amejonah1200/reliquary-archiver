@@ -8,7 +8,7 @@ use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path, Query};
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{BoxError, Extension, Json, Router};
 use futures::io::Cursor;
 use futures::sink::SinkExt;
@@ -31,10 +31,10 @@ use crate::accounts::{Captured, SharedManager};
 #[cfg(feature = "art")]
 use crate::warps::art::{ArtCache, BannerArt, Layer, LayerArt, Manifest, Surface};
 use crate::warps::item;
-use crate::warps::service::Command::{ImportCsv, ImportSrs};
+use crate::warps::service::Command::{self, ImportCsv, ImportSrs};
 use crate::warps::service::{
     GachaStandingJson, PullJson, WarpEvent, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls,
-    gacha_json, gacha_stats_json, json_from_pulls, summary,
+    gacha_json, gacha_stats_json, json_from_pulls, status_json, summary,
 };
 use crate::warps::stats::{Correction, Outcome, Place};
 use crate::warps::Pool;
@@ -226,6 +226,8 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}/gacha/corrections", put(corrections_handler))
         .route("/accounts/{uid}/gacha/pulls", get(pulls_json_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/gacha/pulls/csv", get(pulls_download_handler))
+        .route("/accounts/{uid}/status", get(status_handler))
+        .route("/accounts/{uid}/status/sync", post(status_sync_handler))
         .route("/accounts/{uid}/summary", get(summary_download_handler))
         .route("/info/banners", get(banners_handler))
         .route("/info/banners/{id}", get(banner_handler));
@@ -820,6 +822,31 @@ async fn pulls_download_handler(
         .unwrap()
 }
 
+/// Whether the archiver is keeping the account up to date: the authkey it syncs with, when it last
+/// synced and what went wrong when it didn't, and when it next looks at the history. An account it
+/// has never heard of answers with nulls rather than a 404, like `/gacha`
+#[cfg(feature = "warps")]
+async fn status_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    let store = service.store.lock().await;
+    match status_json(&store, uid, Timestamp::now()) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// Fetches the history from the game now. The service handles commands one at a time and a sync
+/// walks the game's history API pool by pool, so this answers `202` once queued rather than
+/// blocking: the outcome is observable in `/status` as `last_sync`, `last_error` and `next_look`
+/// move. A sync needs a working authkey — when there isn't one the queued command fails and
+/// `last_error` says why
+#[cfg(feature = "warps")]
+async fn status_sync_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    service.send(Command::Sync(uid));
+    StatusCode::ACCEPTED.into_response()
+}
+
 #[cfg(feature = "warps")]
 async fn summary_download_handler(
     Path(uid): Path<u32>,
@@ -1365,7 +1392,7 @@ mod tests {
         assert_eq!(body["updated"], serde_json::json!("2023-11-14T22:13:20Z"));
 
         // An account no export was saved of serves nothing
-        let (headers, _) = fetch(port, &format!("/accounts/{}/{UID}/inventory", UID + 1), "").await;
+        let (headers, _) = fetch(port, &format!("/accounts/{}/inventory", UID + 1), "").await;
         assert!(headers.starts_with("http/1.1 404"), "{headers}");
 
         stop.abort();
@@ -1524,6 +1551,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_status_serves_the_sync_machinery_and_a_sync_can_be_asked_for() {
+        use crate::accounts::MultiAccountManager;
+        use crate::warps::api::HistoryKey;
+        use crate::warps::store::KeyOrigin;
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-status-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        let pulled = crate::warps::from_second(Timestamp::now().as_second() - 60);
+        {
+            let mut store = service.store.lock().await;
+            store
+                .set_authkey(UID, &HistoryKey::for_region(false, "authkey".into()), KeyOrigin::Capture, pulled)
+                .unwrap();
+            store.set_synced(UID, pulled, None).unwrap();
+            store
+                .record_live(
+                    UID,
+                    &reliquary_archiver::export::fribbels::Pull {
+                        gacha_id: 2142,
+                        request_no: Some(1576),
+                        captured_at: pulled,
+                        banner: None,
+                        items: vec![reliquary_archiver::export::fribbels::PulledItem { item_id: 20011, rarity: Some(3) }],
+                    },
+                )
+                .unwrap();
+        }
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/status"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["uid"], serde_json::json!(UID));
+        assert_eq!(body["key"]["origin"], serde_json::json!("capture"));
+        assert_eq!(serde_json::from_value::<Timestamp>(body["key"]["obtained_at"].clone()).unwrap(), pulled);
+        assert_eq!(serde_json::from_value::<Timestamp>(body["last_sync"].clone()).unwrap(), pulled);
+        assert_eq!(body["last_error"], serde_json::Value::Null);
+        // The live pull is looked for once its hour is published, which is after it was made
+        let look: Timestamp = serde_json::from_value(body["next_look"].clone()).unwrap();
+        assert!(look > pulled, "{look} is not after the pull it looks for");
+
+        // An account never heard of answers with nulls rather than a 404
+        let (headers, body) = fetch(port, &format!("/accounts/{}/status", UID + 1), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "uid": UID + 1,
+                "key": null,
+                "last_sync": null,
+                "last_error": null,
+                "next_look": null,
+            })
+        );
+
+        // A sync is queued rather than waited on: the answer is 202, and the outcome lands in
+        // /status. The key is gone by now — expired or deleted — so the queued sync ends without
+        // asking the history, which keeps this test off the network
+        service.store.lock().await.delete_authkey(UID).unwrap();
+        let (headers, _) = post(port, &format!("/accounts/{UID}/status/sync")).await;
+        assert!(headers.starts_with("http/1.1 202"), "{headers}");
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_correction_is_kept_and_the_answer_is_the_updated_gacha() {
         use crate::accounts::MultiAccountManager;
         use crate::warps::{Pool, Pull, Sources};
@@ -1674,6 +1780,25 @@ mod tests {
             body.len()
         );
         request.push_str(body);
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let head = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the response has no headers");
+        let headers = String::from_utf8_lossy(&response[..head]).to_lowercase();
+        (headers, response[head + 4..].to_vec())
+    }
+
+    /// One POST of the server's `path` without a body, answering with the response's headers,
+    /// lowercased, and its body
+    async fn post(port: u16, path: &str) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
 
         let mut response = Vec::new();

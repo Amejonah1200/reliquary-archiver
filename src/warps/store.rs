@@ -136,6 +136,7 @@ const SAME_REQUEST_WITHIN: SignedDuration = SignedDuration::from_hours(24);
 
 /// Where an authkey came from
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum KeyOrigin {
     /// The capture saw the game ask for it
     Capture,

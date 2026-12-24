@@ -1667,6 +1667,34 @@ pub fn gacha_stats_json(store: &Store, uid: u32) -> rusqlite::Result<GachaStatsJ
     Ok(GachaStatsJson { uid, pools })
 }
 
+/// Whether the archiver is keeping an account up to date, as `GET /accounts/{uid}/status` serves
+/// it: its own machinery — the key it syncs with, when it last synced and what went wrong when it
+/// didn't, and when it next looks at the history
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StatusJson {
+    pub uid: u32,
+    /// The authkey it has for the account — where it came from and when it got it — or null when
+    /// it has none
+    pub key: Option<KeyState>,
+    pub last_sync: Option<Timestamp>,
+    pub last_error: Option<String>,
+    /// When the history is next looked at for the live pulls waiting, or null when none wait or
+    /// the key no longer works
+    pub next_look: Option<Timestamp>,
+}
+
+pub fn status_json(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Result<StatusJson> {
+    let key = store.authkey(uid)?.map(|key| key_state(&key));
+    let account = store.account(uid)?;
+    Ok(StatusJson {
+        uid,
+        key,
+        last_sync: account.last_sync,
+        last_error: account.last_error,
+        next_look: next_look_for(store, uid, now)?,
+    })
+}
+
 /// When to look in the history next for the account's live pulls, at `now`: none when none are
 /// waiting or the key no longer works
 fn next_look_for(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Result<Option<Timestamp>> {
@@ -2525,6 +2553,49 @@ mod tests {
         assert!(character.starts_unknown);
         assert_eq!(character.carried_in, None);
         assert_eq!(character.avg_pity5, Some(1.0));
+    }
+
+    #[test]
+    fn the_status_serves_the_key_the_sync_and_the_next_look() {
+        let at = crate::warps::from_second;
+        const UID: u32 = 801234567;
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .set_authkey(UID, &HistoryKey::for_region(false, "authkey".into()), KeyOrigin::Capture, at(9 * 3600))
+            .unwrap();
+        // The sync at 09:00 went well, the one after it failed
+        store.set_synced(UID, at(9 * 3600), None).unwrap();
+        store.set_synced(UID, at(9 * 3600 + 1800), Some("the history said no")).unwrap();
+        store
+            .record_live(
+                UID,
+                &fribbels::Pull {
+                    gacha_id: 2142,
+                    request_no: Some(1576),
+                    captured_at: at(8 * 3600 + 5 * 60),
+                    banner: None,
+                    items: vec![fribbels::PulledItem { item_id: 20011, rarity: Some(3) }],
+                },
+            )
+            .unwrap();
+
+        let now = at(10 * 3600);
+        let status = status_json(&store, UID, now).unwrap();
+        assert_eq!(status.uid, UID);
+        assert_eq!(status.key, Some(KeyState { origin: KeyOrigin::Capture, obtained_at: at(9 * 3600) }));
+        assert_eq!(status.last_sync, Some(at(9 * 3600)));
+        assert_eq!(status.last_error.as_deref(), Some("the history said no"));
+        // The 08:05 pull is in the 08:00 hour, published by 09:45; now is past that, so the
+        // history is looked at again in ten minutes
+        assert_eq!(status.next_look, Some(at(10 * 3600 + 600)));
+
+        // An account never heard of answers with nulls rather than an error
+        let stranger = status_json(&store, UID + 1, now).unwrap();
+        assert_eq!(stranger.uid, UID + 1);
+        assert_eq!(stranger.key, None);
+        assert_eq!(stranger.last_sync, None);
+        assert_eq!(stranger.last_error, None);
+        assert_eq!(stranger.next_look, None);
     }
 
     #[tokio::test]
