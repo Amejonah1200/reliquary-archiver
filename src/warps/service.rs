@@ -1173,25 +1173,15 @@ pub fn json_from_pulls(store: &Store, uid: u32, pulls: &mut [Pull]) -> Vec<PullJ
     pulls.iter().zip(&records).map(|(pull, record)| PullJson::from(pull, record)).collect()
 }
 
-/// An item a banner features or gives, as `/info/banners` serves it: its id, and the name and
-/// star rating the baked game data knows of it, `None` and empty when it knows neither
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct BannerItemJson {
-    pub item_id: u32,
-    pub name: String,
-    pub rarity: Option<u8>,
-}
-
 /// A banner as `/info/banners` serves it: which warp it is, when it ran — `None` for one that
-/// doesn't end — and what it features and gives on a lost 50/50, each item with the name and
-/// star rating the baked game data knows of it. A banner's own name is left out: neither the
-/// game's packets nor Star Rail Station's list has them
+/// doesn't end — and the items it features and gives on a lost 50/50, as bare ids clients resolve
+/// from the game data they bundle. A banner's own name is left out: neither the game's packets nor
+/// Star Rail Station's list has them
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BannerJson {
     pub gacha_id: u32,
     /// The game's warp type number, as the history numbers it
     pub gacha_type: u32,
-    pub pool: &'static str,
     /// The banner's name to show: its pool's label, then the name of the 5 star it features —
     /// nothing has a banner's own name, the game's packets and Star Rail Station's list alike, so
     /// this stands in for one, the way the warp screen shows a pool's label over its featured
@@ -1200,9 +1190,9 @@ pub struct BannerJson {
     pub begin: Option<Timestamp>,
     pub end: Option<Timestamp>,
     /// The items with a raised rate, 5 and 4 stars
-    pub rate_up: Vec<BannerItemJson>,
+    pub rate_up: Vec<u32>,
     /// What it gives on a lost 50/50, as far as outcomes or a backup told
-    pub off: Vec<BannerItemJson>,
+    pub off: Vec<u32>,
     /// The item the banner's art is filed under: hsr-warp-art, the source of the game's banner
     /// art, keeps each banner's layers under the 5 star it features rather than under the
     /// banner's own id. `None` when the banner features no 5 star the baked data rates
@@ -1226,27 +1216,23 @@ pub fn banner_json(store: &Store, gacha_id: u32) -> rusqlite::Result<Option<Bann
 fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
     let pool = Pool::from_gacha_id(banner.gacha_id)?;
     let db = get_database();
-    let item = |item_id: u32| BannerItemJson {
-        item_id,
-        name: db.warp_item_name(item_id).unwrap_or_default(),
-        rarity: db.warp_item_rarity(item_id),
+    // The 5 star the banner features, by the baked data's rating: its name heads the title, and
+    // its id is what the banner's art is filed under
+    let featured = banner.rate_up.iter().find(|item| db.warp_item_rarity(**item) == Some(5));
+    let art_item = featured.copied();
+    let name = featured.and_then(|item| db.warp_item_name(*item)).filter(|name| !name.is_empty());
+    let title = match name {
+        Some(name) => format!("{} — {}", pool.label(), name),
+        None => pool.label().to_string(),
     };
-    let rate_up: Vec<BannerItemJson> = banner.rate_up.into_iter().map(|item_id| item(item_id)).collect();
-    let featured = rate_up.iter().find(|item| item.rarity == Some(5));
-    let title = match featured {
-        Some(featured) if !featured.name.is_empty() => format!("{} — {}", pool.label(), featured.name),
-        _ => pool.label().to_string(),
-    };
-    let art_item = featured.map(|item| item.item_id);
     Some(BannerJson {
         gacha_id: banner.gacha_id,
         gacha_type: pool.gacha_type(),
-        pool: pool.label(),
         title,
         begin: banner.begin,
         end: banner.end,
-        rate_up,
-        off: banner.off.into_iter().map(|item_id| item(item_id)).collect(),
+        rate_up: banner.rate_up,
+        off: banner.off,
         art_item,
     })
 }
@@ -2322,16 +2308,20 @@ mod tests {
         let banner = &banners[0];
         assert_eq!(banner.gacha_id, 2142);
         assert_eq!(banner.gacha_type, 11);
-        assert_eq!(banner.pool, "Character");
         assert_eq!(banner.begin, Some(crate::warps::from_second(1_790_000_000)));
         assert_eq!(banner.end, Some(crate::warps::from_second(1_792_000_000)));
-        assert_eq!(banner.rate_up.iter().map(|item| item.item_id).collect::<Vec<_>>(), [1511, 1213]);
-        assert_eq!(banner.off.iter().map(|item| item.item_id).collect::<Vec<_>>(), [1501]);
-        // What the baked game data knows of each item joins what the banners say
-        for item in banner.rate_up.iter().chain(&banner.off) {
-            assert_eq!(item.name, get_database().warp_item_name(item.item_id).unwrap_or_default());
-            assert_eq!(item.rarity, get_database().warp_item_rarity(item.item_id));
-        }
+        // What the banner features are bare ids; clients resolve names and rarities from the game
+        // data they bundle
+        assert_eq!(banner.rate_up, [1511, 1213]);
+        assert_eq!(banner.off, [1501]);
+        // On the wire the banner is exactly these fields: no pool label, no per-item names or
+        // rarities — the gacha type keys the pool, the ids resolve themselves
+        let json = serde_json::to_value(banner).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["art_item", "begin", "end", "gacha_id", "gacha_type", "off", "rate_up", "title"]);
+        assert_eq!(json["rate_up"], serde_json::json!([1511, 1213]));
+        assert_eq!(json["off"], serde_json::json!([1501]));
 
         assert_eq!(banner_json(&store, 2142).unwrap().map(|b| b.gacha_id), Some(2142));
         assert_eq!(banner_json(&store, 9999).unwrap(), None);
