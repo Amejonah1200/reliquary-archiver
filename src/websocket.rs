@@ -15,7 +15,7 @@ use futures::sink::SinkExt;
 use futures::stream::{SplitSink, StreamExt};
 use futures::{AsyncReadExt, TryStreamExt};
 use jiff::Timestamp;
-use reliquary_archiver::export::fribbels::{CaptureEvent, Material, OptimizerEvent};
+use reliquary_archiver::export::fribbels::{CaptureEvent, GachaFunds, Material, OptimizerEvent};
 use reliquary_archiver::export::tracking;
 #[cfg(feature = "metrics")]
 use reliquary_archiver::metrics;
@@ -32,9 +32,10 @@ use crate::accounts::{Captured, SharedManager};
 use crate::warps::art::{ArtCache, BannerArt, Layer, LayerArt, Manifest, Surface};
 use crate::warps::service::Command::{ImportCsv, ImportSrs};
 use crate::warps::service::{
-    PullJson, WarpEvent, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls, json_from_pulls,
-    summary,
+    GachaStandingJson, PullJson, WarpEvent, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls,
+    gacha_json, json_from_pulls, summary,
 };
+use crate::warps::item;
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -218,6 +219,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}", get(account_handler))
         .route("/accounts/{uid}/export", get(export_handler))
         .route("/accounts/{uid}/inventory", get(inventory_handler))
+        .route("/accounts/{uid}/gacha", get(gacha_handler))
         .route("/accounts/{uid}/pulls", get(pulls_json_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/pulls/csv", get(pulls_download_handler))
         .route("/accounts/{uid}/summary", get(summary_download_handler))
@@ -362,13 +364,67 @@ struct InventoryJson {
     updated: Option<Timestamp>,
 }
 
-/// The saved export as far as `/inventory` reads it: the material bag, and only it. The export's
-/// own type isn't deserializable — its `source`, `build` and trailblazer are `&'static str` — so
-/// the bag is read back through this
+/// The saved export as far as the gacha endpoints read it: what the account was bought with and
+/// what its bag holds. The export's own type isn't deserializable — its `source`, `build` and
+/// trailblazer are `&'static str` — so those fields are read back through this
 #[cfg(feature = "warps")]
 #[derive(Deserialize)]
-struct SavedMaterials {
+struct SavedHoldings {
+    gacha: GachaFunds,
     materials: Vec<Material>,
+}
+
+/// What the account holds, as the capture or the saved export has it: what it was bought with and
+/// what its bag holds, and when the bag last arrived
+#[cfg(feature = "warps")]
+struct Holdings {
+    funds: GachaFunds,
+    materials: Vec<Material>,
+    updated: Option<Timestamp>,
+}
+
+/// What the account holds, from the live capture's view while the account is connected and its
+/// export is complete, else from the export the database saved, which outlives a restart. None
+/// when neither is there; the error's text when the saved export can't be read back
+#[cfg(feature = "warps")]
+async fn holdings(state: &WebSocketServerState, uid: u32) -> Result<Option<Holdings>, String> {
+    // The manager's lock is the one the capture's heavy command reading takes, so the holdings are
+    // read on a blocking thread, as the export handler does — only the clone is this handler's work
+    let manager = state.manager.clone();
+    let live = tokio::task::spawn_blocking(move || {
+        let manager = manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(exporter) = manager.account_exporter(uid).filter(|exporter| exporter.is_initialized()) else {
+            return None;
+        };
+        Some(Holdings {
+            funds: exporter.gacha_funds(),
+            materials: exporter.materials().values().cloned().collect(),
+            updated: exporter.materials_updated(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(live) = live {
+        return Ok(Some(live));
+    }
+    let Some(service) = &state.warp_service else { todo!() };
+    let store = service.store.lock().await;
+    let Some(saved) = store.export_json(uid).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let saved: SavedHoldings = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+    let updated = store.export_state(uid).map_err(|e| e.to_string())?.and_then(|state| state.last_export);
+    Ok(Some(Holdings {
+        funds: saved.gacha,
+        materials: saved.materials,
+        updated,
+    }))
+}
+
+/// How many of a stack the bag holds, or none when the bag doesn't hold it
+#[cfg(feature = "warps")]
+fn bag_count(materials: &[Material], id: u32) -> u32 {
+    materials.iter().find(|material| material.id == id).map(|material| material.count).unwrap_or(0)
 }
 
 /// What the account holds: the whole material bag, credit among it as one stack. The live
@@ -376,55 +432,72 @@ struct SavedMaterials {
 /// database saved, which outlives a restart. 404 when neither is there
 #[cfg(feature = "warps")]
 async fn inventory_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
-    // The manager's lock is the one the capture's heavy command reading takes, so the bag is read
-    // on a blocking thread, as the export handler does — only the clone is this handler's own work
-    let manager = state.manager.clone();
-    let live = match tokio::task::spawn_blocking(move || {
-        let manager = manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        manager
-            .account_exporter(uid)
-            .filter(|exporter| exporter.is_initialized())
-            .map(|exporter| {
-                let materials: Vec<Material> = exporter.materials().values().cloned().collect();
-                (materials, exporter.materials_updated())
-            })
-    })
-    .await
-    {
-        Ok(live) => live,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let (materials, updated) = match live {
-        Some((materials, updated)) => (materials, updated),
-        None => {
-            let Some(service) = &state.warp_service else { todo!() };
-            let store = service.store.lock().await;
-            let saved = match store.export_json(uid) {
-                Ok(Some(saved)) => saved,
-                Ok(None) => return (StatusCode::NOT_FOUND, "the archiver holds no export of that account").into_response(),
-                Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-            };
-            let materials: SavedMaterials = match serde_json::from_str(&saved) {
-                Ok(materials) => materials,
-                Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-            };
-            let updated = match store.export_state(uid) {
-                Ok(state) => state.and_then(|state| state.last_export),
-                Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-            };
-            (materials.materials, updated)
+    match holdings(&state, uid).await {
+        Ok(Some(holdings)) => Json(InventoryJson {
+            uid,
+            materials: holdings
+                .materials
+                .iter()
+                .map(|material| MaterialJson {
+                    id: material.id,
+                    count: material.count,
+                })
+                .collect(),
+            updated: holdings.updated,
+        })
+        .into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "the archiver holds no export of that account").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
+}
+
+/// The account's gacha standing and the resources warps are bought with, as `GET /accounts/{uid}/gacha`
+/// serves it — a warp planner's entire need, standing alone
+#[cfg(feature = "warps")]
+#[derive(Serialize)]
+struct GachaJson {
+    uid: u32,
+    funds: GachaFunds,
+    /// Star Rail Special Pass, material 102
+    pass_tickets: u32,
+    /// Undying Starlight, material 252 — the planner converts it to passes at 20:1 itself
+    starlight: u32,
+    #[serde(flatten)]
+    standing: GachaStandingJson,
+}
+
+/// How the account's warps stand: each pool's pity and guarantees over the whole history, the
+/// banner each belongs to, and the resources warps are bought with. Unlike `/inventory` it never
+/// 404s — an account with no warps on record stands at nothing, which is an answer
+#[cfg(feature = "warps")]
+async fn gacha_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let standing = {
+        let Some(service) = &state.warp_service else { todo!() };
+        let store = service.store.lock().await;
+        match gacha_json(&store, uid, Timestamp::now()) {
+            Ok(standing) => standing,
+            Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
         }
     };
-    Json(InventoryJson {
+    let funds = match holdings(&state, uid).await {
+        Ok(Some(holdings)) => Some(holdings),
+        Ok(None) => None,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    };
+    let (funds, pass_tickets, starlight) = match funds {
+        Some(holdings) => (
+            holdings.funds,
+            bag_count(&holdings.materials, item::SPECIAL_PASS),
+            bag_count(&holdings.materials, item::UNDYING_STARLIGHT),
+        ),
+        None => (GachaFunds::default(), 0, 0),
+    };
+    Json(GachaJson {
         uid,
-        materials: materials
-            .iter()
-            .map(|material| MaterialJson {
-                id: material.id,
-                count: material.count,
-            })
-            .collect(),
-        updated,
+        funds,
+        pass_tickets,
+        starlight,
+        standing,
     })
     .into_response()
 }
@@ -1162,6 +1235,90 @@ mod tests {
         // An account no export was saved of serves nothing
         let (headers, _) = fetch(port, &format!("/accounts/{}/{UID}/inventory", UID + 1), "").await;
         assert!(headers.starts_with("http/1.1 404"), "{headers}");
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_gacha_serves_its_standing_and_what_warps_are_bought_with() {
+        use reliquary_archiver::export::fribbels::{Export, GachaFunds, Material, Metadata};
+
+        use crate::accounts::MultiAccountManager;
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-gacha-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        let export = Export {
+            source: "reliquary_archiver",
+            build: "test",
+            version: 4,
+            metadata: Metadata {
+                uid: Some(UID),
+                trailblazer: Some("Destruction"),
+            },
+            gacha: GachaFunds {
+                stellar_jade: 1234,
+                oneric_shards: 56,
+            },
+            // The passes and the starlight ride in the bag as stacks among the rest
+            materials: vec![
+                Material {
+                    id: item::SPECIAL_PASS,
+                    name: "Pass Ticket".into(),
+                    count: 12,
+                    expire_time: None,
+                },
+                Material {
+                    id: item::UNDYING_STARLIGHT,
+                    name: "Undying Starlight".into(),
+                    count: 41,
+                    expire_time: None,
+                },
+            ],
+            light_cones: vec![],
+            relics: vec![],
+            characters: vec![],
+            recon_relics: vec![],
+        };
+        service
+            .store
+            .lock()
+            .await
+            .save_export(UID, &export, crate::warps::from_second(1_700_000_000))
+            .unwrap();
+
+        // No capture is connected, so the saved export is what there is to serve
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/gacha"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["uid"], serde_json::json!(UID));
+        assert_eq!(body["funds"], serde_json::json!({ "stellar_jade": 1234, "oneric_shards": 56 }));
+        assert_eq!(body["pass_tickets"], serde_json::json!(12));
+        assert_eq!(body["starlight"], serde_json::json!(41));
+        // Character, light cone and standard stand whether they've been pulled on or not
+        assert_eq!(
+            body["pools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pool| pool["gacha_type"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [11, 12, 1]
+        );
+        assert_eq!(body["unconfirmed"], serde_json::json!(0));
+        assert_eq!(body["request_counter"], serde_json::Value::Null);
 
         stop.abort();
         service.finish().await;

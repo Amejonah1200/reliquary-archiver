@@ -1421,7 +1421,34 @@ pub(crate) fn summary(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Resu
     }
 
     // The banners begun, the standard one aside: it features its whole pool
-    let begun: Vec<PoolBanner> = store
+    let mut banners = shown_banners(rate_up_banners(store, now)?, now);
+    banners.sort_by(featured_first);
+    for &item in banners.iter().flat_map(|b| b.fives.iter().chain(&b.fours)) {
+        names.entry(item).or_insert_with(|| item_name(item));
+    }
+
+    let key = store.authkey(uid)?.map(|key| key_state(&key));
+    Ok(Summary {
+        next_look: next_look_for(&store, uid, now)?,
+        uid,
+        total: pulls.len(),
+        unconfirmed: pulls.iter().filter(|p| p.id.is_none()).count(),
+        requests,
+        request_counter: account.request_counter,
+        key,
+        last_sync: account.last_sync,
+        last_error: account.last_error,
+        pools,
+        names,
+        banners,
+    })
+}
+
+/// The banners begun by `now` that feature rate-ups, the standard one aside: it features its whole
+/// pool, so there's nothing to feature on it
+fn rate_up_banners(store: &Store, now: Timestamp) -> rusqlite::Result<Vec<PoolBanner>> {
+    let db = get_database();
+    Ok(store
         .begun_banners(now)?
         .into_iter()
         .filter_map(|banner| {
@@ -1446,27 +1473,81 @@ pub(crate) fn summary(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Resu
             })
         })
         .filter(|banner| !banner.fives.is_empty())
-        .collect();
-    let mut banners = shown_banners(begun, now);
-    banners.sort_by(featured_first);
-    for &item in banners.iter().flat_map(|b| b.fives.iter().chain(&b.fours)) {
-        names.entry(item).or_insert_with(|| item_name(item));
-    }
+        .collect())
+}
 
-    let key = store.authkey(uid)?.map(|key| key_state(&key));
-    Ok(Summary {
-        next_look: next_look_for(&store, uid, now)?,
-        uid,
-        total: pulls.len(),
-        unconfirmed: pulls.iter().filter(|p| p.id.is_none()).count(),
-        requests,
-        request_counter: account.request_counter,
-        key,
-        last_sync: account.last_sync,
-        last_error: account.last_error,
+/// One pool's standing, as `GET /accounts/{uid}/gacha` serves it
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PoolStandingJson {
+    /// The game's warp type number, as the history numbers it
+    pub gacha_type: u32,
+    /// The banner this pool's standing belongs to — running now, or the last it ran; null when no
+    /// banner of it has been recorded
+    pub gacha_id: Option<u32>,
+    /// Pulls since the last 5 star and 4 star
+    pub pity5: u32,
+    pub pity4: u32,
+    /// Whether the next 5 star (4 star) is guaranteed to be featured, when that's known
+    pub guarantee5: Option<bool>,
+    pub guarantee4: Option<bool>,
+    /// How many pulls the pool holds, and how many were 5 stars and 4 stars
+    pub total: usize,
+    pub count5: usize,
+    pub count4: usize,
+}
+
+/// How the account's warps stand, without the resources that ride with it on the wire: each
+/// pool's pity and guarantees, and the banner each belongs to
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GachaStandingJson {
+    /// Every pool with pulls, plus character, light cone and standard always
+    pub pools: Vec<PoolStandingJson>,
+    /// Live pulls waiting for the history
+    pub unconfirmed: usize,
+    /// The account's warp request counter as of the latest pull seen live
+    pub request_counter: Option<u32>,
+}
+
+/// The account's warps' standing at `now`: each pool's pity and guarantees, worked out over the
+/// whole history including the user's corrections, and the banner each belongs to
+pub fn gacha_json(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Result<GachaStandingJson> {
+    let pulls = store.pulls(uid)?;
+    let rate_ups = store.rate_ups()?;
+    let refs: Vec<&Pull> = pulls.iter().collect();
+    let db = get_database();
+    let account = store.account(uid)?;
+    let complete = history_complete(&account, &pulls);
+    let corrections = store.corrections(uid)?;
+    let no_corrections = Corrections::new();
+
+    // The banners each pool shows, running or the last it ran, the featured one first
+    let mut shown = shown_banners(rate_up_banners(store, now)?, now);
+    shown.sort_by(featured_first);
+
+    let pools: Vec<PoolStandingJson> = Pool::ALL
+        .iter()
+        .filter(|&&pool| matches!(pool, Pool::Character | Pool::LightCone | Pool::Standard) || pulls.iter().any(|p| p.pool == pool))
+        .map(|&pool| {
+            let corrections = corrections.get(&pool).unwrap_or(&no_corrections);
+            let stats = pool_stats(pool, &refs, &rate_ups, corrections, complete, |item| db.warp_item_rarity(item));
+            PoolStandingJson {
+                gacha_type: pool.gacha_type(),
+                gacha_id: shown.iter().find(|banner| banner.pool == pool).map(|banner| banner.gacha_id),
+                pity5: stats.pity5,
+                pity4: stats.pity4,
+                guarantee5: stats.guarantee5,
+                guarantee4: stats.guarantee4,
+                total: stats.total,
+                count5: stats.count5,
+                count4: stats.count4,
+            }
+        })
+        .collect();
+
+    Ok(GachaStandingJson {
         pools,
-        names,
-        banners,
+        unconfirmed: pulls.iter().filter(|p| p.id.is_none()).count(),
+        request_counter: account.request_counter,
     })
 }
 
@@ -2193,5 +2274,55 @@ mod tests {
         assert_eq!((summary.total, summary.requests), (3, 2));
         assert_eq!(summary.session(crate::warps::from_second(1_700_000_000)).count(), 3);
         assert_eq!(summary.session(crate::warps::from_second(1_700_000_001)).count(), 0);
+    }
+
+    #[test]
+    fn the_gacha_standing_is_each_pool_s_pity_and_the_banner_it_stands_on() {
+        const UID: u32 = 801234567;
+        // A 5 star the baked game data rates, whatever this build's data holds
+        let five = (1001..2000).find(|id| get_database().warp_item_rarity(*id) == Some(5)).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        // A banner running at the standing's time, so the character pool's standing belongs to it
+        store
+            .add_known_banners(&[reliquary_archiver::export::gacha::Banner {
+                gacha_id: 2142,
+                begin: crate::warps::from_second(1_699_999_000),
+                end: None,
+                rate_up: vec![five],
+            }])
+            .unwrap();
+        store
+            .merge_history(
+                UID,
+                &[Pull {
+                    id: Some(1_700_000_000_000_000_067),
+                    uid: UID,
+                    pool: Pool::Character,
+                    gacha_id: 2142,
+                    item_id: five,
+                    rarity: 5,
+                    time: crate::warps::from_second(1_700_000_000),
+                    request_no: None,
+                    batch_index: 0,
+                    sources: Sources::API,
+                    row: None,
+                }],
+                Sources::API,
+            )
+            .unwrap();
+        // The history reaches back to the account's first warp
+        store.set_request_counter(UID, 0).unwrap();
+
+        let standing = gacha_json(&store, UID, crate::warps::from_second(1_700_000_100)).unwrap();
+        // Character, light cone and standard stand whether they've been pulled on or not; the
+        // departure and collaboration pools don't until they have
+        assert_eq!(standing.pools.iter().map(|pool| pool.gacha_type).collect::<Vec<_>>(), [11, 12, 1]);
+        let character = &standing.pools[0];
+        assert_eq!(character.gacha_id, Some(2142));
+        assert_eq!((character.total, character.count5, character.count4), (1, 1, 0));
+        // The one pull was the 5 star, so nothing has come since it, and the 4 star counter has
+        // never been reset
+        assert_eq!((character.pity5, character.pity4), (0, 1));
+        assert_eq!((standing.unconfirmed, standing.request_counter), (0, Some(0)));
     }
 }
