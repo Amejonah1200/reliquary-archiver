@@ -293,8 +293,8 @@ async fn accounts_handler(Extension(state): Extension<Arc<WebSocketServerState>>
     }
 }
 
-/// One account: how its warps stand, what its login and saved export say of it, and how its
-/// history last fared. 404 when the database holds nothing of it
+/// One account: who plays it and how fresh what the archiver holds of it is. 404 when the
+/// database holds nothing of it
 #[cfg(feature = "warps")]
 async fn account_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
