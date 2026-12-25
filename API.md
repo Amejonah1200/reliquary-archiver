@@ -42,8 +42,7 @@ Answers are compressed for clients whose `accept-encoding` accepts gzip or defla
 | `GET /accounts/{uid}` | `warps` | one account's profile |
 | `GET /accounts/{uid}/export` | `warps` | the fribbels export, made on demand |
 | `GET /accounts/{uid}/inventory` | `warps` | the account's whole material bag |
-| `GET /accounts/{uid}/gacha` | `warps` | how the warps stand, and what they're bought with |
-| `GET /accounts/{uid}/gacha/stats` | `warps` | what the record says |
+| `GET /accounts/{uid}/gacha` | `warps` | how the warps stand, what the record says, and what they're bought with |
 | `PUT /accounts/{uid}/gacha/corrections` | `warps` | correct the record; answers the new standing |
 | `GET /accounts/{uid}/gacha/pulls` | `warps` | the pull record, as JSON — or as CSV when asked |
 | `POST /accounts/{uid}/gacha/pulls` | `warps` | import a CSV or Star Rail Station backup |
@@ -180,10 +179,10 @@ resolves those from the game data it bundles.
 
 ### `GET /accounts/{uid}/gacha`
 
-How the account's warps stand, and the resources warps are bought with — the counters a warp
-planner plans against. What the history says of the warps — average pity, the 50/50 record — is at
-`/gacha/stats`. Unlike `/inventory` it never `404`s: an account with no warps on record stands at
-nothing, which is an answer.
+How the account's warps stand, what the record says of them, and the resources warps are bought
+with — the counters a warp planner plans against, and the history behind them. The pull-by-pull
+record is `/gacha/pulls`. Unlike `/inventory` it never `404`s: an account with no warps on record
+stands at nothing, which is an answer.
 
 ```json
 {
@@ -198,7 +197,14 @@ nothing, which is an answer.
       "guarantee4": false,
       "total": 500,
       "count5": 8,
-      "count4": 45
+      "count4": 45,
+      "avg_pity5": 62.3,
+      "won5": 4,
+      "lost5": 2,
+      "won4": 20,
+      "lost4": 15,
+      "carried_in": { "pity5": 30, "pity4": null, "guarantee5": true, "guarantee4": null, "outcome": null },
+      "starts_unknown": false
     }
   ],
   "unconfirmed": 2,
@@ -213,13 +219,23 @@ nothing, which is an answer.
   passes at 20:1 itself). All are counted from the bag. They come from the same live-else-saved
   holdings as `/inventory`, and stand at `0` when there are none.
 - `pools` covers character, light cone and standard always, plus every pool with pulls. Each entry
-  is a warp type's standing, not a banner's: banners of the type running at once share one pity
+  is a warp type's, not a banner's: banners of the type running at once share one pity
   counter, and a banner's end carries the counters to the next of its type untouched. Which banners
   those are, and what each features, is `/info/banners`'s — ask it for the type's banners, `active`
   for the ones running now.
 - `pity5`/`pity4` are pulls since the last 5 star and 4 star; `guarantee5`/`guarantee4` say
   whether the next 5 star (4 star) is known to be featured, `null` when it isn't known either way.
   All are worked out over the whole history, including the user's corrections.
+- `total` is the pool's pull count; `count5`/`count4` every 5 star and 4 star pulled; `avg_pity5`
+  the average pity the pool's 5 stars came at.
+- `won5`/`lost5` are the 50/50 record for the 5 stars, and `won4`/`lost4` the same for a banner's
+  rate-up 4 stars: won and lost, the win rate `won5`/(`won5`+`lost5`) and `won4`/(`won4`+`lost4`).
+  Neither counts a star that arrived guaranteed — its 50/50 having been lost before it — or one the
+  record can't tell, and neither is a count of stars pulled: every 5 star pulled is `count5`, every
+  4 star `count4`.
+- `carried_in` is what the counters were set to before the pool's first pull, when the user said —
+  `null` when they never did. `starts_unknown` says the pulls may not reach back to the account's
+  first warp and nothing was said of what came before them: the oldest pity may be short.
 - `unconfirmed` counts the live pulls waiting for the history; `request_counter` is the account's
   warp request counter as of the latest pull seen live.
 
@@ -231,45 +247,6 @@ The query narrows, and `400`s for a `gacha_type` the game doesn't number:
 
 `funds`, `unconfirmed` and `request_counter` are the account's own and stand whole whatever the
 query narrows.
-
-### `GET /accounts/{uid}/gacha/stats`
-
-What the record says: each pool's average pity, 50/50 record, carried-in counters and whether the
-oldest pity may be short. The standing isn't here — that's `/gacha` — and the 5★ history comes
-from `/gacha/pulls`, filtered to 5★. Same pool coverage as `/gacha`; never `404`s.
-
-```json
-{
-  "uid": 800000001,
-  "pools": [
-    {
-      "gacha_type": 11,
-      "avg_pity5": 62.3,
-      "won5": 4,
-      "lost5": 2,
-      "won4": 20,
-      "lost4": 15,
-      "carried_in": {
-        "pity5": 30,
-        "pity4": null,
-        "guarantee5": true,
-        "guarantee4": null,
-        "outcome": null
-      },
-      "starts_unknown": false
-    }
-  ]
-}
-```
-
-`won5`/`lost5` are the 50/50 record for the 5 stars, and `won4`/`lost4` the same for a banner's
-rate-up 4 stars: won and lost, the win rate `won5`/(`won5`+`lost5`) and `won4`/(`won4`+`lost4`).
-Neither counts a star that arrived guaranteed — its 50/50 having been lost before it — or one the
-record can't tell, and neither is a count of stars pulled: every 5 star pulled is `count5` on
-`/gacha`, every 4 star `count4`.
-`carried_in` is what the counters were set to before the pool's first pull, when the user said —
-`null` when they never did. `starts_unknown` says the pulls may not reach back to the account's
-first warp and nothing was said of what came before them: the oldest pity may be short.
 
 ### `PUT /accounts/{uid}/gacha/corrections`
 
@@ -606,7 +583,7 @@ The redesign is breaking, confirmed OK. What's gone, and what serves it now:
 
 | Gone | Served by |
 |---|---|
-| `GET /accounts/{uid}/summary` | `/gacha` (standing) + `/gacha/stats` (record) + `/status` (sync machinery) |
+| `GET /accounts/{uid}/summary` | `/gacha` (standing + record) + `/status` (sync machinery) |
 | `GET /accounts/{uid}/pulls`, `/pulls/csv`, `POST /pulls` | the `/gacha/pulls` family |
 | `AccountDetailJson`'s pools / funds / sync fields | `/gacha`, `/inventory`, `/status` |
 | `Summary`'s wire fields for key, sync, banners, names, 5★ highlights | `/status`, `/info/banners`, `/gacha/pulls` — or gone, clients resolve `item_id` from their own game data |
