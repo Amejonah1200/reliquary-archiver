@@ -487,7 +487,7 @@ doesn't know it.
 The art routes hand out hsr-warp-art's files at their source by default: its files are
 content-addressed and immutable, and they sit in an R2 bucket behind Cloudflare's cache, so the
 archiver redirects to them and lets the browser and the CDN cache from there. A request carrying
-`?cache=1` gets the bytes from the archiver instead — it fetches the file once, keeps it under the
+`?cache=true` gets the bytes from the archiver instead — it fetches the file once, keeps it under the
 cache folder, and serves it from there — for clients that would rather get everything from one
 place. What the archiver fetches on its own, beyond asked files, is the manifest (`index.json`),
 never edge-cached — it's how a new version is found out — with a kept copy standing in for a day,
@@ -559,21 +559,21 @@ can ask for the same path at `GET /info/art/{file}` below.
 An art file, by the path the manifest files it under — `characters/1306/avatar.jxl`, say, the path
 a layer `url` carries after the source's base — and versioned the same way, `?v=`.
 
-By default this is a `302` redirect to the file's address at the art's source,
-`{source}/{file}?v={version}`, transparent to the `<img>` and the CDN that consume it. A request
-carrying `?cache=1` gets the bytes from the archiver instead: the file is fetched from the source
-once, kept under the cache folder, and served from there — for clients that would rather get
-everything from one place, or that can't reach the source's CDN. The cache is keyed by the
-version, so a new version is a new address and an old one is never stale.
+By default — `cache` left out, or `?cache=false` — this is a `302` redirect to the file's address
+at the art's source, `{source}/{file}?v={version}`, transparent to the `<img>` and the CDN that
+consume it. A request carrying `?cache=true` gets the bytes from the archiver instead: the file is
+fetched from the source once, kept under the cache folder, and served from there — for clients that
+would rather get everything from one place, or that can't reach the source's CDN. The cache is keyed
+by the version, so a new version is a new address and an old one is never stale.
 
-Statuses: `502` when the file can't be had from the source in cache mode; `503` when there's no
-cache folder to keep it in. A plain redirect only points — whether the file is there is the
-source's answer.
+Statuses: `400` for a `cache` that isn't `true` or `false`; `502` when the file can't be had from
+the source in cache mode; `503` when there's no cache folder to keep it in. A plain redirect only
+points — whether the file is there is the source's answer.
 
 ### `GET /info/art/items/{item}`
 
 An item's icon, as a `302` redirect to the icon's address at the art's source, versioned the same
-way — or, with `?cache=1`, fetched once, cached and served the way `GET /info/art/{file}` does.
+way — or, with `?cache=true`, fetched once, cached and served the way `GET /info/art/{file}` does.
 An item's icon isn't enumerated in any manifest, so this route is the directory that maps an id to
 a link — and a redirect is transparent to the `<img>` that consumes it. This is what pairs with
 the `item_id` the JSON history gives each pull.
