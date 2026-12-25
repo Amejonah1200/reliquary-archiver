@@ -98,7 +98,8 @@ then by uid. A client can default to the first.
     "pulls": 1234,
     "newest_pull": "2026-12-20T10:00:00Z",
     "funds": { "stellar_jade": 1234, "oneric_shards": 56, "standard_passes": 3, "special_passes": 12, "starlight": 34 },
-    "last_seen": "2026-12-24T08:00:00Z"
+    "last_seen": "2026-12-24T08:00:00Z",
+    "last_export": "2026-12-24T07:30:00Z"
   }
 ]
 ```
@@ -132,9 +133,8 @@ database holds nothing of it.
 }
 ```
 
-The profile is the list's object plus `last_export` — the same fields, the same shape. The pull
-records, the standing and the archiver's own state have names now: `/gacha/pulls`, `/gacha` and
-`/status`.
+The profile is the list's object — the same fields, the same shape.
+The pull records, the standing and the archiver's own state have names now: `/gacha/pulls`, `/gacha` and `/status`.
 
 ### `GET /accounts/{uid}/export`
 
