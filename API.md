@@ -199,11 +199,12 @@ stands at nothing, which is an answer.
       "count5": 8,
       "count4": 45,
       "avg_pity5": 62.3,
+      "avg_pity4": 4.7,
       "won5": 4,
       "lost5": 2,
       "won4": 20,
       "lost4": 15,
-      "carried_in": { "pity5": 30, "pity4": null, "guarantee5": true, "guarantee4": null, "outcome": null },
+      "adjusted_start": { "pity5": 30, "pity4": null, "guarantee5": true, "guarantee4": null, "outcome": null },
       "starts_unknown": false
     }
   ],
@@ -227,15 +228,15 @@ stands at nothing, which is an answer.
   whether the next 5 star (4 star) is known to be featured, `null` when it isn't known either way.
   All are worked out over the whole history, including the user's corrections.
 - `total` is the pool's pull count; `count5`/`count4` every 5 star and 4 star pulled; `avg_pity5`
-  the average pity the pool's 5 stars came at.
+  and `avg_pity4` the average pity the pool's 5 stars and 4 stars came at.
 - `won5`/`lost5` are the 50/50 record for the 5 stars, and `won4`/`lost4` the same for a banner's
   rate-up 4 stars: won and lost, the win rate `won5`/(`won5`+`lost5`) and `won4`/(`won4`+`lost4`).
   Neither counts a star that arrived guaranteed — its 50/50 having been lost before it — or one the
   record can't tell, and neither is a count of stars pulled: every 5 star pulled is `count5`, every
   4 star `count4`.
-- `carried_in` is what the counters were set to before the pool's first pull, when the user said —
-  `null` when they never did. `starts_unknown` says the pulls may not reach back to the account's
-  first warp and nothing was said of what came before them: the oldest pity may be short.
+- `adjusted_start` is what the counters were set to before the pool's first pull, when the user
+  said — `null` when they never did. `starts_unknown` says the pulls may not reach back to the
+  account's first warp and nothing was said of what came before them: the oldest pity may be short.
 - `unconfirmed` counts the live pulls waiting for the history; `request_counter` is the account's
   warp request counter as of the latest pull seen live.
 
