@@ -45,9 +45,8 @@ Answers are compressed for clients whose `accept-encoding` accepts gzip or defla
 | `GET /accounts/{uid}/gacha` | `warps` | how the warps stand, and what they're bought with |
 | `GET /accounts/{uid}/gacha/stats` | `warps` | what the record says |
 | `PUT /accounts/{uid}/gacha/corrections` | `warps` | correct the record; answers the new standing |
-| `GET /accounts/{uid}/gacha/pulls` | `warps` | the pull record, as JSON |
+| `GET /accounts/{uid}/gacha/pulls` | `warps` | the pull record, as JSON — or as CSV when asked |
 | `POST /accounts/{uid}/gacha/pulls` | `warps` | import a CSV or Star Rail Station backup |
-| `GET /accounts/{uid}/gacha/pulls/csv` | `warps` | the pull record, as CSV |
 | `GET /accounts/{uid}/status` | `warps` | the archiver's own sync machinery |
 | `POST /accounts/{uid}/status/sync` | `warps` | fetch the history now |
 | `GET /info/banners` | `warps` | every banner the database knows |
@@ -168,13 +167,23 @@ the saved export's. `404` when neither is there.
 }
 ```
 
+The query narrows, and `400`s for an `items` value that isn't ids:
+
+| Parameter | Narrows by |
+|---|---|
+| `items` | the bag's stacks of these item ids, comma separated; an id the bag doesn't hold simply doesn't appear |
+
+The bag is bare ids and counts, so filtering by name, rarity or kind is the client's — it
+resolves those from the game data it bundles.
+
 ## Gacha
 
 ### `GET /accounts/{uid}/gacha`
 
-How the account's warps stand, and the resources warps are bought with — a warp planner's entire
-need, standing alone. Unlike `/inventory` it never `404`s: an account with no warps on record
-stands at nothing, which is an answer.
+How the account's warps stand, and the resources warps are bought with — the counters a warp
+planner plans against. What the history says of the warps — average pity, the 50/50 record — is at
+`/gacha/stats`. Unlike `/inventory` it never `404`s: an account with no warps on record stands at
+nothing, which is an answer.
 
 ```json
 {
@@ -183,7 +192,6 @@ stands at nothing, which is an answer.
   "pools": [
     {
       "gacha_type": 11,
-      "gacha_id": 2142,
       "pity5": 42,
       "pity4": 3,
       "guarantee5": true,
@@ -204,14 +212,25 @@ stands at nothing, which is an answer.
   warps); and `starlight` (Undying Starlight, material `252` — a planner converts it to special
   passes at 20:1 itself). All are counted from the bag. They come from the same live-else-saved
   holdings as `/inventory`, and stand at `0` when there are none.
-- `pools` covers character, light cone and standard always, plus every pool with pulls.
-  `gacha_id` is the banner the pool's standing belongs to — running now, or the last it ran — and
-  `null` when no banner of it has been recorded.
+- `pools` covers character, light cone and standard always, plus every pool with pulls. Each entry
+  is a warp type's standing, not a banner's: banners of the type running at once share one pity
+  counter, and a banner's end carries the counters to the next of its type untouched. Which banners
+  those are, and what each features, is `/info/banners`'s — ask it for the type's banners, `active`
+  for the ones running now.
 - `pity5`/`pity4` are pulls since the last 5 star and 4 star; `guarantee5`/`guarantee4` say
   whether the next 5 star (4 star) is known to be featured, `null` when it isn't known either way.
   All are worked out over the whole history, including the user's corrections.
 - `unconfirmed` counts the live pulls waiting for the history; `request_counter` is the account's
   warp request counter as of the latest pull seen live.
+
+The query narrows, and `400`s for a `gacha_type` the game doesn't number:
+
+| Parameter | Narrows by |
+|---|---|
+| `gacha_type` | the warps of these warp types, comma separated |
+
+`funds`, `unconfirmed` and `request_counter` are the account's own and stand whole whatever the
+query narrows.
 
 ### `GET /accounts/{uid}/gacha/stats`
 
@@ -321,7 +340,7 @@ The pool, the item's name and rarity are not here: clients resolve them from `ga
   anything, so what a pull turned out to be doesn't change with what's asked for.
 
 The query narrows, and `400`s for a `since` that isn't a time, an `only` that isn't one of those,
-or a `direction` that isn't `asc` or `desc`:
+a `direction` that isn't `asc` or `desc`, or a `format` that isn't `json` or `csv`:
 
 | Parameter | Narrows by |
 |---|---|
@@ -330,6 +349,7 @@ or a `direction` that isn't `asc` or `desc`:
 | `since` | pulls from this time on, as RFC 3339 or Unix seconds |
 | `limit` | at most this many, the first in the order `direction` asks for |
 | `only` | `unconfirmed`, `confirmed` and `corrected`, comma separated in any order; all by default |
+| `format` | `json` — the default — or `csv`, the record as CSV |
 
 `unconfirmed` keeps the pulls still waiting for their id, `confirmed` those the history has;
 `corrected` keeps the pulls a correction is pinned to, and combines with the rest —
@@ -346,6 +366,16 @@ the newest pull seen so far walks the history a page at a time toward the presen
 the second, so a page cut mid-second repeats that second's pulls on the next page. A `desc` page
 is simply the newest N and doesn't continue with `since`.
 
+With `?format=csv` the record comes as CSV, `text/csv`, the same order and the same worked-out
+outcomes as the JSON. Deducible fields are off it, as in the JSON: the pool from `gacha_type`, the
+name and the rarity from `item_id`, which clients resolve from their game data.
+
+```
+id,uid,gacha_type,gacha_id,item_id,time,request_no,batch_index,result
+```
+
+`id`, `request_no` and `result` are empty where they're `null` on the wire.
+
 ### `POST /accounts/{uid}/gacha/pulls`
 
 Imports a warp history, as a multipart upload. A file named `*.csv` is imported as a warp history
@@ -356,18 +386,6 @@ parsable ones rejected with the rest.
 
 Imports run through the service's command queue, like a sync: the outcome is observable as the
 pulls arrive and in `/status`, where the key's `last_sync` and `last_error` move.
-
-### `GET /accounts/{uid}/gacha/pulls/csv`
-
-The pull record as CSV, `text/csv`, the same order and the same worked-out outcomes as the JSON.
-Deducible fields are off it, as in the JSON: the pool from `gacha_type`, the name and the rarity
-from `item_id`, which clients resolve from their game data.
-
-```
-id,uid,gacha_type,gacha_id,item_id,time,request_no,batch_index,result
-```
-
-`id`, `request_no` and `result` are empty where they're `null` on the wire.
 
 ## Status
 
@@ -445,19 +463,35 @@ Star Rail Station and what the capture has seen are both in the database.
   under the 5 star it features rather than under the banner's own id. `null` when the banner
   features no 5 star the baked data rates.
 
+The query narrows — filters combine — and `400`s for a `gacha_type` or `item` that isn't an id, or
+a `since`/`until` that isn't a time:
+
+| Parameter | Narrows by |
+|---|---|
+| `gacha_type` | the banners of these warp types, comma separated |
+| `active` | the banners running now: begun, and not ended — one that doesn't end (`end` null) counts as running |
+| `since` | banners from this time on, as RFC 3339 or Unix seconds |
+| `until` | banners up to this time, as RFC 3339 or Unix seconds |
+| `item` | the banners featuring this item, in `rate_up` or `off` |
+
+`since` and `until` together keep the banners overlapping the window they set — begun before it
+ends, and ended after it begins, or with no end at all.
+
 ### `GET /info/banners/{id}`
 
-The banner `id`, or `404` when the database doesn't know it.
+The banner `id`, as the same object `/info/banners` lists for it, or `404` when the database
+doesn't know it.
 
 ## Art
 
-The art routes are a directory, not a proxy: hsr-warp-art's files are content-addressed and
-immutable, and they sit in an R2 bucket behind Cloudflare's cache, so the archiver hands out links
-to the source and lets the browser and the CDN cache from there — a redirect by default, and the
-bytes themselves only when a request asks for them with `?cache=1`. What the archiver fetches on
-its own is the manifest (`index.json`), never edge-cached — it's how a new version is found out —
-with a kept copy standing in for a day, and for a source that can't be reached at all; and any art
-file asked for with `?cache=1`, which it then keeps under the cache folder.
+The art routes hand out hsr-warp-art's files at their source by default: its files are
+content-addressed and immutable, and they sit in an R2 bucket behind Cloudflare's cache, so the
+archiver redirects to them and lets the browser and the CDN cache from there. A request carrying
+`?cache=1` gets the bytes from the archiver instead — it fetches the file once, keeps it under the
+cache folder, and serves it from there — for clients that would rather get everything from one
+place. What the archiver fetches on its own, beyond asked files, is the manifest (`index.json`),
+never edge-cached — it's how a new version is found out — with a kept copy standing in for a day,
+and for a source that can't be reached at all.
 
 The source is hsr-warp-art's bucket (`https://sparxie.anemew.me`) unless
 `RELIQUARY_ARCHIVER_WARP_ART` says otherwise. The value must be an http(s) URL; one that isn't is
