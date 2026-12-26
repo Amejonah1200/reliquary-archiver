@@ -37,8 +37,8 @@ use crate::warps::csv;
 use crate::warps::item;
 use crate::warps::service::Command::{self, ImportCsv, ImportSrs};
 use crate::warps::service::{
-    AccountJson, FundsJson, GachaStandingJson, PullJson, WarpEvent, WarpService, banner_json, banners_json, gacha_json, json_from_pulls,
-    status_json,
+    AccountJson, BannerJson, FundsJson, GachaStandingJson, PullJson, WarpEvent, WarpService, banner_json, banners_json, gacha_json,
+    json_from_pulls, status_json,
 };
 use crate::warps::stats::{Correction, Outcome, Place};
 use crate::warps::store::HeldAccount;
@@ -277,6 +277,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
     #[cfg(feature = "art")]
     let service = service
         .route("/info/banners/{id}/art", get(banner_art_handler))
+        .route("/info/art/{*file}", get(art_file_handler))
         .route("/info/art/items/{item}", get(item_icon_handler));
     let service = service
         .route("/ws", get(ws_handler))
@@ -1072,15 +1073,85 @@ async fn status_sync_handler(Path(uid): Path<u32>, Extension(state): Extension<A
 }
 
 /// Every banner the database knows, as JSON: what it features and when it ran. The baked list
-/// from Star Rail Station and what the capture has seen are both in the database
+/// from Star Rail Station and what the capture has seen are both in the database. The query
+/// narrows — the filters combine
 #[cfg(feature = "warps")]
-async fn banners_handler(Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+async fn banners_handler(
+    Query(query): Query<BannersQuery>,
+    Extension(state): Extension<Arc<WebSocketServerState>>,
+) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
     let store = service.store.lock().await;
     match banners_json(&store) {
-        Ok(banners) => Json(banners).into_response(),
+        Ok(banners) => match narrowed_banners(banners, &query, Timestamp::now()) {
+            Ok(banners) => Json(banners).into_response(),
+            Err(reason) => error(StatusCode::BAD_REQUEST, reason),
+        },
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
+}
+
+/// What a `GET /info/banners` request may ask to narrow the banners by
+#[cfg(feature = "warps")]
+#[derive(Deserialize)]
+struct BannersQuery {
+    /// Only the banners of these warp types, comma separated
+    gacha_type: Option<String>,
+    /// Only the banners running now: begun, and not ended — one that doesn't end counts as
+    /// running. Any value asks for it; the value itself says nothing
+    active: Option<String>,
+    /// Only the banners from this time on, as RFC 3339 or Unix seconds
+    since: Option<String>,
+    /// Only the banners up to this time, as RFC 3339 or Unix seconds
+    until: Option<String>,
+    /// Only the banners featuring this item, in rate_up or off
+    item: Option<String>,
+}
+
+/// The banners the query keeps, each filter combining with the next: the warp types `gacha_type`
+/// names, the banners running now when `active` asks, the window `since`/`until` sets — begun
+/// before it ends and ended after it begins, or never ending — and the banners `item` features,
+/// in `rate_up` or `off`. `Err` for a `gacha_type`/`item` that isn't an id or a `since`/`until`
+/// that isn't a time
+#[cfg(feature = "warps")]
+fn narrowed_banners(banners: Vec<BannerJson>, query: &BannersQuery, now: Timestamp) -> Result<Vec<BannerJson>, String> {
+    let wanted = gacha_type_filter(query.gacha_type.as_deref())?;
+    let since = time_filter(query.since.as_deref())?;
+    let until = time_filter(query.until.as_deref())?;
+    let item = match query.item.as_deref().map(str::trim).filter(|item| !item.is_empty()) {
+        Some(item) => Some(item.parse().map_err(|_| format!("'{item}' isn't an item id"))?),
+        None => None,
+    };
+    let active = query.active.is_some();
+    Ok(banners
+        .into_iter()
+        .filter(|banner| {
+            wanted.as_ref().is_none_or(|types| types.contains(&banner.gacha_type))
+                && (!active
+                    || (banner.begin.is_some_and(|begin| begin <= now) && banner.end.is_none_or(|end| end >= now)))
+                // `since` keeps the banners still running from then on — or never ending; `until`
+                // the banners that began by then, or whose beginning isn't known. Together they
+                // keep the banners overlapping the window they set
+                && since.is_none_or(|since| banner.end.is_none_or(|end| end >= since))
+                && until.is_none_or(|until| banner.begin.is_none_or(|begin| begin <= until))
+                && item.is_none_or(|item| banner.rate_up.contains(&item) || banner.off.contains(&item))
+        })
+        .collect())
+}
+
+/// A time a query asked for, as RFC 3339 or Unix seconds, or nothing when it didn't ask — the
+/// empty string asking for nothing too
+#[cfg(feature = "warps")]
+fn time_filter(text: Option<&str>) -> Result<Option<Timestamp>, String> {
+    let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let time = text
+        .parse::<Timestamp>()
+        .ok()
+        .or_else(|| Timestamp::from_second(text.parse().ok()?).ok())
+        .ok_or_else(|| format!("'{text}' isn't a time, as RFC 3339 or Unix seconds"))?;
+    Ok(Some(time))
 }
 
 /// The banner `id`, or 404 when the database doesn't know it
@@ -1139,12 +1210,122 @@ async fn banner_art_handler(Path(id): Path<u32>, Extension(state): Extension<Arc
     .into_response()
 }
 
-/// An item's icon: a redirect to the icon's address at the art's source. An item's icon isn't
-/// enumerated in any manifest, so this route is the directory that maps an id to a link — and a
-/// redirect is transparent to the `<img>` that consumes it. This is what pairs with the `item_id`
-/// the JSON history gives each pull
+/// What an art request may ask: `?cache=true` gets the file's bytes from the archiver instead of
+/// the redirect to them at the art's source
 #[cfg(feature = "art")]
-async fn item_icon_handler(Path(item): Path<u32>) -> axum::response::Response {
+#[derive(Deserialize)]
+struct ArtQuery {
+    /// `true` for the archiver's bytes, `false` — and nothing at all — for the redirect
+    cache: Option<String>,
+}
+
+/// What `cache` asked for: the archiver's bytes, `true`; the redirect, `false` — and nothing at
+/// all, and the empty string, for the default. Anything else is the error's text
+#[cfg(feature = "art")]
+fn cache_filter(cache: Option<&str>) -> Result<bool, String> {
+    match cache.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(other) => Err(format!("'{other}' isn't true or false")),
+    }
+}
+
+/// The content type an art file's bytes go out as, guessed from its extension — the art files are
+/// mostly JPEG XL, and anything else goes out as the bytes it is
+#[cfg(feature = "art")]
+fn art_content_type(file: &str) -> &'static str {
+    let extension = file.rsplit_once('.').map(|(_, extension)| extension).unwrap_or_default();
+    match extension.to_ascii_lowercase().as_str() {
+        "jxl" => "image/jxl",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// What an art file is answered with: its address at the art's source, or its bytes
+#[cfg(feature = "art")]
+#[derive(Debug)]
+enum ArtAnswer {
+    Redirect(String),
+    Bytes(Vec<u8>),
+}
+
+/// The answer for the art file `file`: the redirect to its address at the art's source —
+/// `{source}/{file}?v={version}` — or, when `cache` asked for it, or the source is a folder with
+/// no address to redirect to, the file itself: fetched once from the source and kept under the
+/// cache folder ever after, so a kept copy can never be stale
+#[cfg(feature = "art")]
+async fn art_file(art: &ArtCache, file: &str, cache: bool) -> Result<ArtAnswer, (StatusCode, String)> {
+    let manifest = art.manifest().await.map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
+    match art.url(&manifest, file) {
+        // A plain redirect only points; whether the file is there is the source's answer
+        Ok(url) if !cache => Ok(ArtAnswer::Redirect(url)),
+        _ => art
+            .file(&manifest, file)
+            .await
+            .map(ArtAnswer::Bytes)
+            .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string())),
+    }
+}
+
+/// An art file's answer as the response: the redirect to its address, or its bytes, the content
+/// type guessed from the file's extension
+#[cfg(feature = "art")]
+fn art_answer(answer: ArtAnswer, file: &str) -> axum::response::Response {
+    match answer {
+        ArtAnswer::Redirect(url) => match HeaderValue::from_str(&url) {
+            Ok(location) => Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, location)
+                .body(axum::body::Body::from(""))
+                .expect("a location is a valid header value")
+                .into_response(),
+            Err(err) => error(
+                StatusCode::BAD_GATEWAY,
+                format!("the file's address at the art's source isn't usable: {err}"),
+            ),
+        },
+        ArtAnswer::Bytes(bytes) => ([(header::CONTENT_TYPE, art_content_type(file))], bytes).into_response(),
+    }
+}
+
+/// An art file, by the path the manifest files it under — `characters/1306/avatar.jxl`, say: a
+/// redirect to its address at the art's source by default, its bytes when `?cache=true` asks, or
+/// when the source is a folder with no address to redirect to
+#[cfg(feature = "art")]
+async fn art_file_handler(Path(file): Path<String>, Query(query): Query<ArtQuery>) -> axum::response::Response {
+    let cache = match cache_filter(query.cache.as_deref()) {
+        Ok(cache) => cache,
+        Err(reason) => return error(StatusCode::BAD_REQUEST, reason),
+    };
+    // The file is the ask's, not the manifest's: nothing may reach outside the source
+    if file.is_empty() || file.starts_with('/') || file.split('/').any(|part| part == "..") {
+        return error(StatusCode::BAD_REQUEST, "that isn't a path under the art");
+    }
+    let Some(art) = ArtCache::cache() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in");
+    };
+    match art_file(art, &file, cache).await {
+        Ok(answer) => art_answer(answer, &file),
+        Err((status, reason)) => error(status, reason),
+    }
+}
+
+/// An item's icon: a redirect to the icon's address at the art's source, or its bytes when
+/// `?cache=true` asks. An item's icon isn't enumerated in any manifest, so this route is the
+/// directory that maps an id to a link — and a redirect is transparent to the `<img>` that
+/// consumes it. This is what pairs with the `item_id` the JSON history gives each pull
+#[cfg(feature = "art")]
+async fn item_icon_handler(Path(item): Path<u32>, Query(query): Query<ArtQuery>) -> axum::response::Response {
+    let cache = match cache_filter(query.cache.as_deref()) {
+        Ok(cache) => cache,
+        Err(reason) => return error(StatusCode::BAD_REQUEST, reason),
+    };
     let Some(art) = ArtCache::cache() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in");
     };
@@ -1155,25 +1336,11 @@ async fn item_icon_handler(Path(item): Path<u32>) -> axum::response::Response {
     let Some(file) = manifest.item_icon(item) else {
         return error(StatusCode::NOT_FOUND, "the art has no icon for that item");
     };
-    let url = match art.url(&manifest, file) {
-        Ok(url) => url,
-        Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err),
-    };
-    let location = match HeaderValue::from_str(&url) {
-        Ok(location) => location,
-        Err(err) => {
-            return error(
-                StatusCode::BAD_GATEWAY,
-                format!("the icon's address at the art's source isn't usable: {err}"),
-            );
-        }
-    };
-    Response::builder()
-        .status(StatusCode::FOUND)
-        .header(header::LOCATION, location)
-        .body(axum::body::Body::from(""))
-        .expect("a location is a valid header value")
-        .into_response()
+    let file = file.to_string();
+    match art_file(art, &file, cache).await {
+        Ok(answer) => art_answer(answer, &file),
+        Err((status, reason)) => error(status, reason),
+    }
 }
 
 /// The item the banner `id`'s art is filed under, from the database: `None` when the banner
@@ -1546,6 +1713,219 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "art")]
+    #[tokio::test]
+    async fn the_art_file_redirects_by_default_and_serves_its_bytes_when_asked() {
+        use crate::warps::art::Source;
+
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-art-file-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("characters/1006")).unwrap();
+        let manifest = serde_json::json!({
+            "game": {"build": "20261029-0524"},
+            "banners": {},
+            "art": {"item": {"1506": {"icon": "items/1506/icon.jxl"}}},
+            "files": {
+                "characters/1006/avatar.jxl": {"sha256": "a".repeat(64)},
+            },
+        });
+        std::fs::write(dir.join("index.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join("characters/1006/avatar.jxl"), b"the file's own bytes").unwrap();
+
+        // A folder source has files to read but no address to redirect to: it serves the bytes,
+        // whether asked or not, and keeps its copy under the cache folder
+        let folder = ArtCache::new(Source::Folder(dir.clone()), dir.join("cache"));
+        for cache in [false, true] {
+            match art_file(&folder, "characters/1006/avatar.jxl", cache)
+                .await
+                .expect("the folder has the file")
+            {
+                ArtAnswer::Bytes(bytes) => assert_eq!(bytes, b"the file's own bytes"),
+                ArtAnswer::Redirect(url) => panic!("a folder source can't redirect to {url}"),
+            }
+        }
+        assert!(dir.join("cache").join("warp-aaaaaaaaaaaaaaaa-characters-1006-avatar.jxl").is_file());
+
+        // A URL source's files are addressed at it, versioned by the manifest's hash — the
+        // redirect is the default, and only points: whether the file is there is the source's
+        // answer
+        let url_cache = dir.join("url-cache");
+        std::fs::create_dir_all(&url_cache).unwrap();
+        std::fs::write(url_cache.join("warp-index.json"), manifest.to_string()).unwrap();
+        let url = ArtCache::new(Source::Url("https://example.com/art".into()), url_cache.clone());
+        match art_file(&url, "characters/1006/avatar.jxl", false).await.unwrap() {
+            ArtAnswer::Redirect(url) => {
+                assert_eq!(url, "https://example.com/art/characters/1006/avatar.jxl?v=aaaaaaaaaaaaaaaa")
+            }
+            ArtAnswer::Bytes(bytes) => panic!("the redirect came as {} bytes", bytes.len()),
+        }
+
+        // ?cache=true gets the bytes: fetched once and kept, so a kept copy answers without the
+        // source — here kept under its version, exactly as the fetch would have kept it
+        std::fs::write(url_cache.join("warp-aaaaaaaaaaaaaaaa-characters-1006-avatar.jxl"), b"the kept copy").unwrap();
+        match art_file(&url, "characters/1006/avatar.jxl", true).await.unwrap() {
+            ArtAnswer::Bytes(bytes) => assert_eq!(bytes, b"the kept copy"),
+            ArtAnswer::Redirect(url) => panic!("the cached ask came as a redirect to {url}"),
+        }
+
+        // A file the source can't give, in cache mode, is a 502 — the kept manifest standing in,
+        // but no copy of the file to fall back on
+        let unreachable_cache = dir.join("unreachable-cache");
+        std::fs::create_dir_all(&unreachable_cache).unwrap();
+        std::fs::write(unreachable_cache.join("warp-index.json"), manifest.to_string()).unwrap();
+        let unreachable = ArtCache::new(Source::Url("http://127.0.0.1:1/art".into()), unreachable_cache);
+        let (status, _) = art_file(&unreachable, "characters/1006/avatar.jxl", true).await.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "art")]
+    #[test]
+    fn the_cache_ask_and_the_content_type_read_their_files() {
+        // Nothing at all, and the empty string, ask for the redirect; only true asks for the bytes
+        assert_eq!(cache_filter(None).unwrap(), false);
+        assert_eq!(cache_filter(Some("")).unwrap(), false);
+        assert_eq!(cache_filter(Some(" false ")).unwrap(), false);
+        assert_eq!(cache_filter(Some("true")).unwrap(), true);
+        assert_eq!(cache_filter(Some("TRUE")).unwrap(), true);
+        assert_eq!(cache_filter(Some("pdf")).err().unwrap(), "'pdf' isn't true or false");
+
+        // The content type is guessed from the extension, the files being mostly JPEG XL
+        assert_eq!(art_content_type("characters/1006/avatar.jxl"), "image/jxl");
+        assert_eq!(art_content_type("icon.PNG"), "image/png");
+        assert_eq!(art_content_type("icon.jpg"), "image/jpeg");
+        assert_eq!(art_content_type("no-extension"), "application/octet-stream");
+    }
+
+    /// axum matches the static `items` segment over the `{*file}` catch-all, and the catch-all
+    /// captures the file's path under `/info/art` without a leading slash: the item icon's route
+    /// keeps its own answer with the file route registered beside it
+    #[tokio::test]
+    async fn the_item_icon_route_wins_over_the_catch_all_art_route() {
+        let router = Router::new()
+            .route("/info/art/{*file}", get(|Path(file): Path<String>| async move { file }))
+            .route("/info/art/items/{item}", get(|| async { "item" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move { axum::serve(listener, router.into_make_service()).await.unwrap() });
+
+        let (headers, body) = fetch(port, "/info/art/items/1506", "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        assert_eq!(body, b"item");
+        let (headers, body) = fetch(port, "/info/art/characters/1006/avatar.jxl", "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        assert_eq!(body, b"characters/1006/avatar.jxl");
+
+        task.abort();
+    }
+
+    #[cfg(feature = "warps")]
+    #[test]
+    fn the_banners_query_narrows_by_type_window_item_and_active() {
+        let banner = |gacha_id: u32, gacha_type: u32, begin: i64, end: Option<i64>, rate_up: Vec<u32>, off: Vec<u32>| BannerJson {
+            gacha_id,
+            gacha_type,
+            title: String::new(),
+            begin: Some(crate::warps::from_second(begin)),
+            end: end.map(crate::warps::from_second),
+            rate_up,
+            off,
+            art_item: None,
+        };
+        // A character banner running now and never ending, a standard banner that ended, and a
+        // light cone banner that hasn't begun, by gacha id as the database serves them
+        let banners = vec![
+            banner(1001, 1, 1_699_000_000, Some(1_699_950_000), vec![12002], vec![1004]),
+            banner(2142, 11, 1_699_900_000, None, vec![1506], vec![]),
+            banner(3142, 12, 1_700_100_000, None, vec![1506], vec![]),
+        ];
+        let query =
+            |gacha_type: Option<&str>, active: Option<&str>, since: Option<&str>, until: Option<&str>, item: Option<&str>| BannersQuery {
+                gacha_type: gacha_type.map(str::to_string),
+                active: active.map(str::to_string),
+                since: since.map(str::to_string),
+                until: until.map(str::to_string),
+                item: item.map(str::to_string),
+            };
+        let ids = |banners: Vec<BannerJson>| banners.into_iter().map(|banner| banner.gacha_id).collect::<Vec<_>>();
+        let now = crate::warps::from_second(1_700_000_000);
+
+        // All of them by default, and when the empty ask narrows nothing
+        assert_eq!(
+            ids(narrowed_banners(banners.clone(), &query(None, None, None, None, None), now).unwrap()),
+            [1001, 2142, 3142]
+        );
+        assert_eq!(
+            ids(narrowed_banners(banners.clone(), &query(Some(""), None, None, None, None), now).unwrap()),
+            [1001, 2142, 3142]
+        );
+        // By warp type, comma separated
+        assert_eq!(
+            ids(narrowed_banners(banners.clone(), &query(Some("1,11"), None, None, None, None), now).unwrap()),
+            [1001, 2142]
+        );
+        // Running now: begun and not ended — the ended one and the not-yet-begun one are out,
+        // whatever the value asks
+        assert_eq!(
+            ids(narrowed_banners(banners.clone(), &query(None, Some("true"), None, None, None), now).unwrap()),
+            [2142]
+        );
+        // From a time on: the ones still running then, or never ending
+        assert_eq!(
+            ids(narrowed_banners(banners.clone(), &query(None, None, Some("1699999999"), None, None), now).unwrap()),
+            [2142, 3142]
+        );
+        // Up to a time: the ones begun by then, RFC 3339 taking the same form as seconds
+        assert_eq!(
+            ids(narrowed_banners(banners.clone(), &query(None, None, None, Some("2023-11-14T22:13:20Z"), None), now).unwrap()),
+            [1001, 2142]
+        );
+        // Together they keep the banners overlapping the window they set
+        assert_eq!(
+            ids(narrowed_banners(
+                banners.clone(),
+                &query(None, None, Some("1699950000"), Some("1700050000"), None),
+                now
+            )
+            .unwrap()),
+            [1001, 2142]
+        );
+        // Featuring an item, in rate_up or off
+        assert_eq!(
+            ids(narrowed_banners(banners.clone(), &query(None, None, None, None, Some("1506")), now).unwrap()),
+            [2142, 3142]
+        );
+        assert_eq!(
+            ids(narrowed_banners(banners.clone(), &query(None, None, None, None, Some("1004")), now).unwrap()),
+            [1001]
+        );
+        // They combine
+        assert_eq!(
+            ids(narrowed_banners(banners.clone(), &query(Some("12"), None, None, None, Some("1506")), now).unwrap()),
+            [3142]
+        );
+        // What isn't an id or a time is refused
+        assert_eq!(
+            narrowed_banners(banners.clone(), &query(Some("99"), None, None, None, None), now)
+                .err()
+                .unwrap(),
+            "99 isn't a warp type"
+        );
+        assert_eq!(
+            narrowed_banners(banners.clone(), &query(None, None, None, None, Some("many")), now)
+                .err()
+                .unwrap(),
+            "'many' isn't an item id"
+        );
+        assert_eq!(
+            narrowed_banners(banners.clone(), &query(None, None, Some("yesterday"), None, None), now)
+                .err()
+                .unwrap(),
+            "'yesterday' isn't a time, as RFC 3339 or Unix seconds"
+        );
+        assert!(narrowed_banners(banners, &query(None, None, None, Some("nope"), None), now).is_err());
     }
 
     #[tokio::test]
@@ -2242,6 +2622,174 @@ mod tests {
         assert_eq!(body["error"], serde_json::json!("99 isn't a warp type"));
         let (headers, _) = fetch(port, &format!("{gacha}?gacha_type=many"), "").await;
         assert!(headers.starts_with("http/1.1 400"), "{headers}");
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_banners_narrow_by_type_window_item_and_active() {
+        use reliquary_archiver::export::gacha::Banner;
+
+        use crate::accounts::MultiAccountManager;
+
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-banners-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
+        // A character banner running now and never ending, a light cone banner that ended, and a
+        // collab character banner that hasn't begun. The baked banners are in the database too,
+        // so each answer is checked against the whole list, and the seeded ones checked to be
+        // where they should be
+        let now = Timestamp::now();
+        let at = |seconds: i64| crate::warps::from_second(now.as_second() + seconds);
+        {
+            let mut store = service.store.lock().await;
+            store
+                .save_banners(&[
+                    Banner {
+                        gacha_id: 2900,
+                        begin: at(-100_000),
+                        end: None,
+                        rate_up: vec![1506],
+                    },
+                    Banner {
+                        gacha_id: 3900,
+                        begin: at(-1_000_000),
+                        end: Some(at(-100_000)),
+                        rate_up: vec![12002],
+                    },
+                    Banner {
+                        gacha_id: 5900,
+                        begin: at(100_000),
+                        end: None,
+                        rate_up: vec![1506],
+                    },
+                ])
+                .unwrap();
+        }
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+        let parse = |body: Vec<u8>| -> Vec<serde_json::Value> { serde_json::from_slice(&body).unwrap() };
+        let ids =
+            |banners: &[serde_json::Value]| -> Vec<u64> { banners.iter().map(|banner| banner["gacha_id"].as_u64().unwrap()).collect() };
+        let bound = |time: Timestamp| time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+        // Every banner as the database holds it, the seeded ones among them
+        let (headers, body) = fetch(port, "/info/banners", "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let all = parse(body);
+        assert!(ids(&all).contains(&2900), "{:?}", ids(&all));
+
+        // By warp type: exactly the list's banners of those types, the seeded running one among
+        // them. Unix seconds here, comma separated
+        let (_, body) = fetch(port, "/info/banners?gacha_type=11", "").await;
+        let narrowed = parse(body);
+        assert!(ids(&narrowed).contains(&2900), "{:?}", ids(&narrowed));
+        assert!(narrowed.iter().all(|banner| banner["gacha_type"] == 11), "{narrowed:?}");
+        let expected: Vec<u64> = all
+            .iter()
+            .filter(|banner| banner["gacha_type"] == 11)
+            .map(|banner| banner["gacha_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids(&narrowed), expected);
+
+        // Running now: begun and not ended — the seeded running one among them, the ended and
+        // the not-yet-begun ones out
+        let (_, body) = fetch(port, "/info/banners?active", "").await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&2900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&3900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+        let now_bound = bound(now);
+        assert!(narrowed.iter().all(|banner| {
+            banner["begin"].as_str().is_some_and(|begin| begin <= now_bound.as_str())
+                && banner["end"].as_str().is_none_or(|end| end >= now_bound.as_str())
+        }));
+
+        // From a time on: the ones still running then, or never ending — the seeded never-ending
+        // one among them, the ended one out. Up to a time: the ones begun by then, the seeded
+        // not-yet-begun one out
+        let since = at(-50_000);
+        let (_, body) = fetch(port, &format!("/info/banners?since={}", since.as_second()), "").await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&3900), "{narrowed_ids:?}");
+        assert!(
+            narrowed
+                .iter()
+                .all(|banner| banner["end"].is_null() || banner["end"].as_str().unwrap() >= bound(since).as_str())
+        );
+        let until = at(-50_000);
+        let (_, body) = fetch(port, &format!("/info/banners?until={}", until.strftime("%Y-%m-%dT%H:%M:%SZ")), "").await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&3900) && narrowed_ids.contains(&2900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+        assert!(
+            narrowed
+                .iter()
+                .all(|banner| banner["begin"].is_null() || banner["begin"].as_str().unwrap() <= bound(until).as_str())
+        );
+
+        // Together they keep the banners overlapping the window: the running one overlaps it,
+        // the ended one ended before it began, the not-yet-begun one begins after it ends
+        let (_, body) = fetch(
+            port,
+            &format!("/info/banners?since={}&until={}", at(-50_000).as_second(), at(50_000).as_second()),
+            "",
+        )
+        .await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&2900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&3900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+
+        // Featuring an item, in rate_up or off: the seeded ones featuring it among them, and
+        // nothing that doesn't
+        let (_, body) = fetch(port, "/info/banners?item=1506", "").await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&2900) && narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&3900), "{narrowed_ids:?}");
+        let want = serde_json::json!(1506);
+        assert!(
+            narrowed.iter().all(|banner| {
+                banner["rate_up"].as_array().unwrap().contains(&want) || banner["off"].as_array().unwrap().contains(&want)
+            })
+        );
+
+        // What isn't an id or a time is refused
+        let (headers, body) = fetch(port, "/info/banners?gacha_type=99", "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!("99 isn't a warp type"));
+        let (headers, body) = fetch(port, "/info/banners?item=many", "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!("'many' isn't an item id"));
+        let (headers, body) = fetch(port, "/info/banners?since=yesterday", "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["error"],
+            serde_json::json!("'yesterday' isn't a time, as RFC 3339 or Unix seconds")
+        );
 
         stop.abort();
         service.finish().await;
