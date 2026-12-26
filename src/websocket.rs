@@ -1045,9 +1045,10 @@ async fn pulls_handler(
     }
 }
 
-/// Whether the archiver is keeping the account up to date: the authkey it syncs with, when it last
-/// synced and what went wrong when it didn't, and when it next looks at the history. An account it
-/// has never heard of answers with nulls rather than a 404, like `/gacha`
+/// Whether the archiver is keeping the account up to date: the keys it syncs with — where they came
+/// from, whether they still work, when the history was last asked and what went wrong when it
+/// wasn't, and when it's next looked at — all belonging to the key. An account it has never heard
+/// of answers with an empty `key` rather than a 404, like `/gacha`
 #[cfg(feature = "warps")]
 async fn status_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
@@ -2296,18 +2297,29 @@ mod tests {
         assert!(headers.starts_with("http/1.1 200"), "{headers}");
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["uid"], serde_json::json!(UID));
-        assert_eq!(body["key"]["origin"], serde_json::json!("capture"));
-        assert_eq!(
-            serde_json::from_value::<Timestamp>(body["key"]["obtained_at"].clone()).unwrap(),
-            pulled
-        );
-        assert_eq!(serde_json::from_value::<Timestamp>(body["last_sync"].clone()).unwrap(), pulled);
-        assert_eq!(body["last_error"], serde_json::Value::Null);
+        let key = &body["key"]["authkey"];
+        assert_eq!(key["origin"], serde_json::json!("capture"));
+        assert_eq!(serde_json::from_value::<Timestamp>(key["obtained_at"].clone()).unwrap(), pulled);
+        // A minute old, inside its window, and the game hasn't refused it
+        assert_eq!(key["valid"], serde_json::json!(true));
+        assert_eq!(serde_json::from_value::<Timestamp>(key["last_sync"].clone()).unwrap(), pulled);
+        assert_eq!(key["last_error"], serde_json::Value::Null);
         // The live pull is looked for once its hour is published, which is after it was made
-        let look: Timestamp = serde_json::from_value(body["next_look"].clone()).unwrap();
+        let look: Timestamp = serde_json::from_value(key["next_look"].clone()).unwrap();
         assert!(look > pulled, "{look} is not after the pull it looks for");
 
-        // An account never heard of answers with nulls rather than a 404
+        // The game refuses the key: it stays here, marked — not worth asking the history with, and
+        // no next look planned, but the sync record stays with it
+        service.store.lock().await.refuse_authkey(UID, Timestamp::now()).unwrap();
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/status"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let key = &body["key"]["authkey"];
+        assert_eq!(key["valid"], serde_json::json!(false));
+        assert_eq!(key["next_look"], serde_json::Value::Null);
+        assert_eq!(serde_json::from_value::<Timestamp>(key["last_sync"].clone()).unwrap(), pulled);
+
+        // An account never heard of answers with an empty key rather than a 404
         let (headers, body) = fetch(port, &format!("/accounts/{}/status", UID + 1), "").await;
         assert!(headers.starts_with("http/1.1 200"), "{headers}");
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -2315,17 +2327,13 @@ mod tests {
             body,
             serde_json::json!({
                 "uid": UID + 1,
-                "key": null,
-                "last_sync": null,
-                "last_error": null,
-                "next_look": null,
+                "key": {},
             })
         );
 
         // A sync is queued rather than waited on: the answer is 202, and the outcome lands in
-        // /status. The key is gone by now — expired or deleted — so the queued sync ends without
-        // asking the history, which keeps this test off the network
-        service.store.lock().await.delete_authkey(UID).unwrap();
+        // /status. The key is refused by now, so the queued sync ends without asking the history,
+        // which keeps this test off the network
         let (headers, _) = post(port, &format!("/accounts/{UID}/status/sync")).await;
         assert!(headers.starts_with("http/1.1 202"), "{headers}");
 

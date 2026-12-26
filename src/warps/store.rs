@@ -31,7 +31,7 @@ pub fn default_path() -> Option<PathBuf> {
     crate::dirs::data_dir().map(|dir| dir.join("warps.sqlite3"))
 }
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = r#"
 CREATE TABLE pulls (
@@ -137,6 +137,13 @@ const TRAILBLAZER_ID: &str = r#"
 ALTER TABLE accounts ADD COLUMN trailblazer_id INTEGER;
 "#;
 
+/// What version 5 adds: when the game refused the account's key, if it did. A key the game has
+/// refused stops working, but it stays in the database — `/status` keeps showing it, marked — until
+/// a new one replaces it
+const REFUSED_AT: &str = r#"
+ALTER TABLE authkeys ADD COLUMN refused_at INTEGER;
+"#;
+
 /// How far apart in time the same live request can be seen twice. A counter that comes again
 /// further apart than this is the counter starting over, not the same request
 const SAME_REQUEST_WITHIN: SignedDuration = SignedDuration::from_hours(24);
@@ -177,12 +184,14 @@ impl FromStr for KeyOrigin {
     }
 }
 
-/// An authkey and where it came from
+/// An authkey, where it came from, and when the game refused it, if it did
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredKey {
     pub key: HistoryKey,
     pub origin: KeyOrigin,
     pub obtained_at: Timestamp,
+    /// When the game refused the key — expired or rejected — or `None` while it hasn't
+    pub refused_at: Option<Timestamp>,
 }
 
 /// What syncing knows about an account
@@ -273,19 +282,25 @@ impl Store {
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => {
-                conn.execute_batch(&format!("BEGIN; {SCHEMA} {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} COMMIT;"))?;
+                conn.execute_batch(&format!(
+                    "BEGIN; {SCHEMA} {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"
+                ))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             1 => {
-                conn.execute_batch(&format!("BEGIN; {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             2 => {
-                conn.execute_batch(&format!("BEGIN; {EXPORTS} {TRAILBLAZER_ID} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             3 => {
-                conn.execute_batch(&format!("BEGIN; {TRAILBLAZER_ID} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"))?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            4 => {
+                conn.execute_batch(&format!("BEGIN; {REFUSED_AT} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
@@ -563,7 +578,7 @@ impl Store {
     pub fn authkey(&self, uid: u32) -> rusqlite::Result<Option<StoredKey>> {
         self.conn
             .query_row(
-                "SELECT authkey, game_biz, origin, obtained_at FROM authkeys WHERE uid = ?1",
+                "SELECT authkey, game_biz, origin, obtained_at, refused_at FROM authkeys WHERE uid = ?1",
                 [uid],
                 |row| {
                     Ok(StoredKey {
@@ -573,13 +588,24 @@ impl Store {
                             .parse()
                             .map_err(|e: String| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, e.into()))?,
                         obtained_at: from_second(row.get(3)?),
+                        refused_at: row.get::<_, Option<i64>>(4)?.map(from_second),
                     })
                 },
             )
             .optional()
     }
 
-    /// Forgets the account's key once it's no use, rather than keep a secret on disk for nothing
+    /// Marks the account's key refused at `at`: the game said no — expired or rejected — and the
+    /// key stops working, but it stays here, marked, until a new one replaces it
+    pub fn refuse_authkey(&self, uid: u32, at: Timestamp) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE authkeys SET refused_at = ?2 WHERE uid = ?1", params![uid, at.as_second()])?;
+        Ok(())
+    }
+
+    /// Drops the account's authkey row: the key is another account's, and never was this account's,
+    /// so removing the mis-attributed row is cleanup. A key this account's game refused stays,
+    /// marked, for `/status` to keep showing
     pub fn delete_authkey(&self, uid: u32) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM authkeys WHERE uid = ?1", [uid])?;
         Ok(())
@@ -1567,6 +1593,31 @@ mod tests {
         assert!(rate_ups[&2116].items.contains(&1214));
         assert!(rate_ups[&2116].not.contains(&21002));
         assert!(rate_ups[&2142].items.contains(&1506));
+    }
+
+    #[test]
+    fn a_refused_key_stays_marked_until_a_new_one_replaces_it() {
+        // A database from version 4 — the version before refused_at — migrates forward to it
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(&format!("{SCHEMA} {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID}"))
+            .unwrap();
+        old.pragma_update(None, "user_version", 4).unwrap();
+        let store = Store::setup(old).unwrap();
+
+        let key = HistoryKey::for_account(UID, "secret".into());
+        store.set_authkey(UID, &key, KeyOrigin::Capture, from_second(100)).unwrap();
+        assert_eq!(store.authkey(UID).unwrap().unwrap().refused_at, None);
+
+        // The game refuses it: the key stays, marked, and a new one replaces it unmarked
+        store.refuse_authkey(UID, from_second(200)).unwrap();
+        let refused = store.authkey(UID).unwrap().unwrap();
+        assert_eq!(
+            (refused.key, refused.origin, refused.refused_at),
+            (key.clone(), KeyOrigin::Capture, Some(from_second(200)))
+        );
+        store.set_authkey(UID, &key, KeyOrigin::Link, from_second(300)).unwrap();
+        let replaced = store.authkey(UID).unwrap().unwrap();
+        assert_eq!((replaced.origin, replaced.refused_at), (KeyOrigin::Link, None));
     }
 
     #[test]

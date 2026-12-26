@@ -26,7 +26,7 @@ pub enum Notice {
     KeyOfAnotherAccount {
         other: u32,
     },
-    /// The history refused the kept authkey, which was dropped
+    /// The history refused the kept authkey, which is marked refused
     KeyRefused(ApiError),
     /// A sync stopped partway. When `retrying`, what synced is kept and the rest is tried again soon
     SyncFailed {

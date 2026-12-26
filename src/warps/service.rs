@@ -264,12 +264,15 @@ pub fn featured_first(a: &PoolBanner, b: &PoolBanner) -> std::cmp::Ordering {
 pub struct KeyState {
     pub origin: KeyOrigin,
     pub obtained_at: Timestamp,
+    /// When the game refused the key — expired or rejected — or `None` while it hasn't
+    pub refused_at: Option<Timestamp>,
 }
 
 impl KeyState {
-    /// Whether it's worth asking the history with
+    /// Whether it's worth asking the history with: the game hasn't refused it, and it's within
+    /// its 24-hour window
     pub fn usable(&self, now: Timestamp) -> bool {
-        now.duration_since(self.obtained_at) < KEY_LIFETIME
+        self.refused_at.is_none() && now.duration_since(self.obtained_at) < KEY_LIFETIME
     }
 }
 
@@ -687,14 +690,15 @@ impl Worker {
     /// Brings the account up to date with the game's history
     async fn sync(&mut self, uid: u32, kind: SyncKind) {
         let quiet = kind == SyncKind::Timed;
-        let key = match self.store.lock().await.authkey(uid) {
-            Ok(Some(key)) => key,
-            _ => {
-                if !quiet {
-                    self.notice(Notice::NoKeyToSync);
-                }
-                return;
+        // A sync needs a working authkey: one the game has refused, or past its window, doesn't
+        // ask the history, however the sync was asked for. The command fails, and last_error says why
+        let key = self.store.lock().await.authkey(uid).ok().flatten();
+        let Some(key) = key.filter(|key| key_state(key).usable(Timestamp::now())) else {
+            self.mark_synced(uid, Some("the account has no authkey worth syncing with")).await;
+            if !quiet {
+                self.notice(Notice::NoKeyToSync);
             }
+            return;
         };
         let full = !quiet || self.full_pending.contains(&uid);
         let pools: Vec<Pool> = if full {
@@ -759,12 +763,14 @@ impl Worker {
         }
         self.mark_synced(uid, Some(&error.to_string())).await;
         match error {
+            // The game said no — the key is dead — but it stays: /status keeps showing it, marked,
+            // until a new one replaces it
             ApiError::Expired => {
-                self.forget_key(uid).await;
+                self.refuse_key(uid).await;
                 self.notice(Notice::KeyExpired);
             }
             ApiError::Rejected(_) => {
-                self.forget_key(uid).await;
+                self.refuse_key(uid).await;
                 self.notice(Notice::KeyRefused(error));
             }
             _ => {
@@ -832,7 +838,18 @@ impl Worker {
         }
     }
 
-    /// Stops using the account's key: it expired, was refused, or is another account's
+    /// Marks the account's key refused: the game said no — expired or rejected — and the key stops
+    /// working, but it stays in `/status`, marked, until a new one replaces it
+    async fn refuse_key(&mut self, uid: u32) {
+        if let Err(e) = self.store.lock().await.refuse_authkey(uid, Timestamp::now()) {
+            warn!(%e, uid, "couldn't mark the authkey refused");
+        }
+        self.due.remove(&uid);
+        self.full_pending.remove(&uid);
+    }
+
+    /// Drops the account's authkey row: the key is another account's, and never was this account's,
+    /// so removing the mis-attributed row is cleanup
     async fn forget_key(&mut self, uid: u32) {
         if let Err(e) = self.store.lock().await.delete_authkey(uid) {
             warn!(%e, uid, "couldn't forget the authkey");
@@ -1604,29 +1621,61 @@ fn correction_json(correction: &Correction) -> CorrectionJson {
 
 /// Whether the archiver is keeping an account up to date, as `GET /accounts/{uid}/status` serves
 /// it: its own machinery — the key it syncs with, when it last synced and what went wrong when it
-/// didn't, and when it next looks at the history
+/// didn't, and when it next looks at the history, all of it belonging to the key. An account it
+/// has never heard of answers with an empty `key` rather than a 404, like `/gacha`
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StatusJson {
     pub uid: u32,
-    /// The authkey it has for the account — where it came from and when it got it — or null when
-    /// it has none
-    pub key: Option<KeyState>,
+    /// The keys it holds for the account, keyed by the type of key it holds
+    pub key: StatusKeysJson,
+}
+
+/// The keys `/status` serves, keyed by the type of key it holds — `"authkey"` today, room for
+/// others as they come. Empty for an account the archiver has never heard of: a key once held
+/// stays here, expired or refused, until a new one replaces it
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StatusKeysJson {
+    /// The authkey it syncs with — where it came from, when it got it, whether it still works,
+    /// when it last synced and what went wrong when it didn't, and when the history is next
+    /// looked at — or nothing when the account never had one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authkey: Option<KeyJson>,
+}
+
+/// The authkey `/status` serves: everything belonging to the key — where it came from, when the
+/// archiver got it, whether it still works, the last sync and its error, and the next look
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct KeyJson {
+    pub origin: KeyOrigin,
+    pub obtained_at: Timestamp,
+    /// Whether it's worth asking the history with: within its 24-hour window, and the game hasn't
+    /// refused it
+    pub valid: bool,
+    /// When it last synced, and what went wrong when it didn't
     pub last_sync: Option<Timestamp>,
     pub last_error: Option<String>,
-    /// When the history is next looked at for the live pulls waiting, or null when none wait or
-    /// the key no longer works
+    /// When the history is next looked at for the live pulls waiting, null when none wait or the
+    /// key no longer works
     pub next_look: Option<Timestamp>,
 }
 
 pub fn status_json(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Result<StatusJson> {
-    let key = store.authkey(uid)?.map(|key| key_state(&key));
     let account = store.account(uid)?;
+    let next_look = next_look_for(store, uid, now)?;
+    let authkey = store.authkey(uid)?.map(|key| {
+        let state = key_state(&key);
+        KeyJson {
+            origin: state.origin,
+            obtained_at: state.obtained_at,
+            valid: state.usable(now),
+            last_sync: account.last_sync,
+            last_error: account.last_error.clone(),
+            next_look,
+        }
+    });
     Ok(StatusJson {
         uid,
-        key,
-        last_sync: account.last_sync,
-        last_error: account.last_error,
-        next_look: next_look_for(store, uid, now)?,
+        key: StatusKeysJson { authkey },
     })
 }
 
@@ -1656,6 +1705,7 @@ fn key_state(key: &StoredKey) -> KeyState {
     KeyState {
         origin: key.origin,
         obtained_at: key.obtained_at,
+        refused_at: key.refused_at,
     }
 }
 
@@ -2494,26 +2544,29 @@ mod tests {
         let now = at(10 * 3600);
         let status = status_json(&store, UID, now).unwrap();
         assert_eq!(status.uid, UID);
-        assert_eq!(
-            status.key,
-            Some(KeyState {
-                origin: KeyOrigin::Capture,
-                obtained_at: at(9 * 3600)
-            })
-        );
-        assert_eq!(status.last_sync, Some(at(9 * 3600)));
-        assert_eq!(status.last_error.as_deref(), Some("the history said no"));
+        let key = status.key.authkey.as_ref().unwrap();
+        assert_eq!(key.origin, KeyOrigin::Capture);
+        assert_eq!(key.obtained_at, at(9 * 3600));
+        // An hour old, inside its window, and the game hasn't refused it
+        assert!(key.valid);
+        assert_eq!(key.last_sync, Some(at(9 * 3600)));
+        assert_eq!(key.last_error.as_deref(), Some("the history said no"));
         // The 08:05 pull is in the 08:00 hour, published by 09:45; now is past that, so the
         // history is looked at again in ten minutes
-        assert_eq!(status.next_look, Some(at(10 * 3600 + 600)));
+        assert_eq!(key.next_look, Some(at(10 * 3600 + 600)));
 
-        // An account never heard of answers with nulls rather than an error
+        // A key the game has refused stays here, marked: not worth asking the history with, and
+        // no next look planned
+        store.refuse_authkey(UID, now).unwrap();
+        let status = status_json(&store, UID, now).unwrap();
+        let key = status.key.authkey.as_ref().unwrap();
+        assert!(!key.valid);
+        assert_eq!(key.next_look, None);
+
+        // An account never heard of answers with an empty key rather than an error
         let stranger = status_json(&store, UID + 1, now).unwrap();
         assert_eq!(stranger.uid, UID + 1);
-        assert_eq!(stranger.key, None);
-        assert_eq!(stranger.last_sync, None);
-        assert_eq!(stranger.last_error, None);
-        assert_eq!(stranger.next_look, None);
+        assert_eq!(stranger.key.authkey, None);
     }
 
     #[tokio::test]
