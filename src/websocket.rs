@@ -520,17 +520,50 @@ fn bag_count(materials: &[Material], id: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// What a `GET /accounts/{uid}/inventory` request may ask to narrow the bag by
+#[cfg(feature = "warps")]
+#[derive(Deserialize)]
+struct InventoryQuery {
+    /// Only the bag's stacks of these item ids, comma separated
+    items: Option<String>,
+}
+
+/// What `items` asked for: the item ids to keep, or `None` for no narrowing. An empty list, like no
+/// list at all, asks for no narrowing; a part that isn't an id is the error's text
+#[cfg(feature = "warps")]
+fn item_filter(items: Option<&str>) -> Result<Option<Vec<u32>>, String> {
+    let Some(items) = items else { return Ok(None) };
+    let mut ids = Vec::new();
+    for part in items.split(',').map(str::trim) {
+        if part.is_empty() {
+            continue;
+        }
+        let id: u32 = part.parse().map_err(|_| format!("'{part}' isn't an item id"))?;
+        ids.push(id);
+    }
+    Ok((!ids.is_empty()).then_some(ids))
+}
+
 /// What the account holds: the whole material bag, credit among it as one stack. The live
 /// capture's bag while the account is connected and its export is complete, else the one the
 /// database saved, which outlives a restart. 404 when neither is there
 #[cfg(feature = "warps")]
-async fn inventory_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+async fn inventory_handler(
+    Path(uid): Path<u32>,
+    Query(query): Query<InventoryQuery>,
+    Extension(state): Extension<Arc<WebSocketServerState>>,
+) -> axum::response::Response {
+    let wanted = match item_filter(query.items.as_deref()) {
+        Ok(wanted) => wanted,
+        Err(reason) => return error(StatusCode::BAD_REQUEST, reason),
+    };
     match holdings(&state, uid).await {
         Ok(Some(holdings)) => Json(InventoryJson {
             uid,
             materials: holdings
                 .materials
                 .iter()
+                .filter(|material| wanted.as_ref().is_none_or(|ids| ids.contains(&material.id)))
                 .map(|material| MaterialJson {
                     id: material.id,
                     count: material.count,
@@ -1452,6 +1485,24 @@ mod tests {
             ])
         );
         assert_eq!(body["updated"], serde_json::json!("2023-11-14T22:13:20Z"));
+
+        // The query narrows the bag to the stacks it asks for, in the bag's own order
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/inventory?items=102"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["materials"], serde_json::json!([ { "id": 102, "count": 12 } ]));
+
+        // A list asks for several; an id the bag doesn't hold simply doesn't appear
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/inventory?items=88888,1,2"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["materials"], serde_json::json!([ { "id": 1, "count": 5000 } ]));
+
+        // A value that isn't ids is the error's text
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/inventory?items=many"), "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!("'many' isn't an item id"));
 
         // An account no export was saved of serves nothing
         let (headers, _) = fetch(port, &format!("/accounts/{}/inventory", UID + 1), "").await;
