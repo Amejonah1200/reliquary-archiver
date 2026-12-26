@@ -31,7 +31,7 @@ pub fn default_path() -> Option<PathBuf> {
     crate::dirs::data_dir().map(|dir| dir.join("warps.sqlite3"))
 }
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE pulls (
@@ -130,6 +130,13 @@ ALTER TABLE accounts ADD COLUMN materials     INTEGER;
 ALTER TABLE accounts ADD COLUMN last_export   INTEGER;
 "#;
 
+/// What version 4 adds: the Trailblazer's character id — 8000 and up, one per path and gender —
+/// which clients resolve from their game data. The export's `metadata.trailblazer` stays the name;
+/// the id is its own column, filled in on the account's next capture
+const TRAILBLAZER_ID: &str = r#"
+ALTER TABLE accounts ADD COLUMN trailblazer_id INTEGER;
+"#;
+
 /// How far apart in time the same live request can be seen twice. A counter that comes again
 /// further apart than this is the counter starting over, not the same request
 const SAME_REQUEST_WITHIN: SignedDuration = SignedDuration::from_hours(24);
@@ -198,6 +205,9 @@ pub struct HeldAccount {
     pub world_level: Option<u32>,
     /// The path it plays, as its last export says
     pub trailblazer: Option<String>,
+    /// The Trailblazer's character id — 8000 and up — filled in on the account's next capture;
+    /// null until one has said it
+    pub trailblazer_id: Option<u32>,
     pub pulls: usize,
     pub newest_pull: Option<Timestamp>,
     pub last_sync: Option<Timestamp>,
@@ -263,15 +273,19 @@ impl Store {
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => {
-                conn.execute_batch(&format!("BEGIN; {SCHEMA} {CORRECTIONS} {EXPORTS} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {SCHEMA} {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             1 => {
-                conn.execute_batch(&format!("BEGIN; {CORRECTIONS} {EXPORTS} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             2 => {
-                conn.execute_batch(&format!("BEGIN; {EXPORTS} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {EXPORTS} {TRAILBLAZER_ID} COMMIT;"))?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            3 => {
+                conn.execute_batch(&format!("BEGIN; {TRAILBLAZER_ID} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
@@ -313,7 +327,8 @@ impl Store {
                     (SELECT MAX(time) FROM pulls WHERE uid = u.uid AND pool IN ({placeholders})) AS newest_pull,
                     a.last_sync,
                     a.last_export,
-                    k.obtained_at
+                    k.obtained_at,
+                    a.trailblazer_id
              FROM uids AS u
              LEFT JOIN accounts AS a ON a.uid = u.uid
              LEFT JOIN authkeys AS k ON k.uid = u.uid"
@@ -334,6 +349,7 @@ impl Store {
                     last_sync: row.get::<_, Option<i64>>(7)?.map(from_second),
                     last_export: row.get::<_, Option<i64>>(8)?.map(from_second),
                     key_obtained_at: row.get::<_, Option<i64>>(9)?.map(from_second),
+                    trailblazer_id: row.get(10)?,
                 })
             })?
             .collect()
@@ -756,6 +772,18 @@ impl Store {
             "INSERT INTO accounts (uid, nickname, level, world_level) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (uid) DO UPDATE SET nickname = ?2, level = ?3, world_level = ?4",
             params![uid, info.nickname, info.level, info.world_level],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps the account's Trailblazer character id, which the capture has said and clients
+    /// resolve from their game data. It's its own column, apart from the export's Trailblazer
+    /// name, and only ever written when a capture has said the id
+    pub fn set_trailblazer_id(&self, uid: u32, trailblazer_id: u32) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO accounts (uid, trailblazer_id) VALUES (?1, ?2)
+             ON CONFLICT (uid) DO UPDATE SET trailblazer_id = ?2",
+            params![uid, trailblazer_id],
         )?;
         Ok(())
     }
@@ -1624,6 +1652,34 @@ mod tests {
     }
 
     #[test]
+    fn the_trailblazer_id_is_kept_in_the_accounts_own_column() {
+        let mut store = Store::open_in_memory().unwrap();
+        // A key alone makes the account known, without any trailblazer id of it
+        let uid = UID + 5;
+        store
+            .set_authkey(
+                uid,
+                &HistoryKey::for_account(uid, "secret".into()),
+                KeyOrigin::Link,
+                from_second(500),
+            )
+            .unwrap();
+        let held = store.held_accounts().unwrap().into_iter().find(|held| held.uid == uid).unwrap();
+        assert_eq!(held.trailblazer_id, None);
+
+        // A capture says the trailblazer's character id, and it's kept in the account's own column
+        store.set_trailblazer_id(uid, 8001).unwrap();
+        let held = store.held_accounts().unwrap().into_iter().find(|held| held.uid == uid).unwrap();
+        assert_eq!(held.trailblazer_id, Some(8001));
+
+        // A later capture replaces it, and the export's trailblazer name is left apart
+        store.set_trailblazer_id(uid, 8005).unwrap();
+        let held = store.held_accounts().unwrap().into_iter().find(|held| held.uid == uid).unwrap();
+        assert_eq!(held.trailblazer_id, Some(8005));
+        assert_eq!(held.trailblazer, None);
+    }
+
+    #[test]
     fn banners_are_kept_all_or_none() {
         let mut store = Store::open_in_memory().unwrap();
         store
@@ -1719,6 +1775,7 @@ mod tests {
             relics: vec![fribbels::Relic::default()],
             characters: vec![fribbels::Character::default()],
             recon_relics: Vec::new(),
+            trailblazer_id: None,
         };
         store.save_export(UID, &export, from_second(100)).unwrap();
 

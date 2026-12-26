@@ -557,9 +557,18 @@ impl Worker {
                         materials = export.materials.len(),
                         "the warp service was told the account's export is complete"
                     );
-                    if let Err(e) = self.store.lock().await.save_export(uid, &export, Timestamp::now()) {
+                    let mut store = self.store.lock().await;
+                    if let Err(e) = store.save_export(uid, &export, Timestamp::now()) {
                         warn!(%e, uid, "couldn't keep the account's export");
                     }
+                    // The Trailblazer's character id rides the export but stays out of its JSON;
+                    // the account's own column keeps it, filled in on this capture
+                    if let Some(trailblazer_id) = export.trailblazer_id {
+                        if let Err(e) = store.set_trailblazer_id(uid, trailblazer_id) {
+                            warn!(%e, uid, "couldn't keep the account's trailblazer id");
+                        }
+                    }
+                    drop(store);
                     self.report_accounts().await;
                 }
                 CaptureEvent::AccountInfo(info) => {
@@ -1853,6 +1862,56 @@ mod tests {
         worker.handle(Command::Sync(801234567)).await;
         worker.handle(Command::UseLink("https://example.com/no-key-here".into())).await;
         assert_eq!(*busy.lock().unwrap(), vec![None, None]);
+    }
+
+    #[tokio::test]
+    async fn a_complete_export_fills_the_accounts_trailblazer_id() {
+        use reliquary_archiver::export::fribbels::{Export, GachaFunds, Metadata};
+
+        const UID: u32 = 801234567;
+        let store = Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap()));
+        let mut worker = Worker::new(store.clone(), Arc::new(|_| {}), broadcast::channel(EVENTS_KEPT).0);
+
+        // The capture's export carries the Trailblazer's character id, which stays out of its JSON
+        let export = Export {
+            source: "reliquary_archiver",
+            build: "test",
+            version: 4,
+            metadata: Metadata {
+                uid: Some(UID),
+                trailblazer: Some("Caelus"),
+            },
+            gacha: GachaFunds {
+                stellar_jade: 0,
+                oneric_shards: 0,
+            },
+            materials: vec![],
+            light_cones: vec![],
+            relics: vec![],
+            characters: vec![],
+            recon_relics: vec![],
+            trailblazer_id: Some(8001),
+        };
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::Initialized(export),
+                live: false,
+            }))
+            .await;
+
+        // The export is kept as it arrived, and its Trailblazer id lands in the account's own column
+        let held = store
+            .lock()
+            .await
+            .held_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|held| held.uid == UID)
+            .expect("the account is kept");
+        assert_eq!(held.trailblazer, Some("Caelus".to_owned()));
+        assert_eq!(held.trailblazer_id, Some(8001));
+        assert!(held.last_export.is_some());
     }
 
     #[tokio::test]

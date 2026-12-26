@@ -160,6 +160,8 @@ impl OptimizerExporter {
         if Database::is_trailblazer(character_id) {
             // Each path has a trailblazer of either gender: Stelle on even ids, Caelus on odd ones
             self.trailblazer = Some(if character_id % 2 == 0 { "Stelle" } else { "Caelus" });
+            // The warp database keeps the id itself, which clients resolve from their game data
+            self.trailblazer_id = Some(character_id);
         }
 
         self.characters.insert(character_id, character);

@@ -16,6 +16,12 @@ pub struct Export {
     pub relics: Vec<Relic>,
     pub characters: Vec<Character>,
     pub recon_relics: Vec<u32>,
+    /// The Trailblazer's character id — 8000 and up, one per path and gender — which clients
+    /// resolve from their game data, as they do every other id. Kept out of the export's JSON:
+    /// it's the warp database's, not the optimizer's, so it rides the capture's `Initialized`
+    /// event and lands in the accounts' own column
+    #[serde(skip)]
+    pub trailblazer_id: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

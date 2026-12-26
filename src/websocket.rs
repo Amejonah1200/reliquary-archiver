@@ -1454,6 +1454,7 @@ mod tests {
             relics: vec![],
             characters: vec![],
             recon_relics: vec![],
+            trailblazer_id: None,
         };
         service
             .store
@@ -1558,6 +1559,7 @@ mod tests {
             relics: vec![],
             characters: vec![],
             recon_relics: vec![],
+            trailblazer_id: None,
         };
         service
             .store

@@ -23,6 +23,7 @@ const HIMEKO: u32 = 1003; // 5* character
 const ARROWS: u32 = 20000; // 3* light cone
 const TWO_STAR_HEAD: u32 = 31011; // relic of set 101
 const CHARACTER_BANNER: u32 = 2001;
+const TRAILBLAZER: u32 = 8001; // a Destruction Trailblazer; even ids are Stelle, odd ones Caelus
 
 fn relic(unique_id: u32, main_affix_id: u32) -> ProtoRelic {
     ProtoRelic {
@@ -171,6 +172,19 @@ fn character_arriving_after_its_base_avatar_is_resolved_immediately() {
         .ingest_multipath_character(&path_data(MARCH_7TH))
         .expect("should be resolved");
     assert_eq!(character.level, 50);
+}
+
+#[test]
+fn the_trailblazer_s_character_id_is_kept_alongside_its_name() {
+    let mut exporter = OptimizerExporter::new();
+    exporter.ingest_character(&base_avatar(TRAILBLAZER, 80, 6));
+    exporter.ingest_multipath_character(&path_data(TRAILBLAZER));
+
+    // The capture keeps the Trailblazer's character id, not just the gender name derived from it,
+    // and the export carries it for the warp database to keep
+    assert_eq!(exporter.trailblazer(), Some("Caelus"));
+    assert_eq!(exporter.trailblazer_id(), Some(TRAILBLAZER));
+    assert_eq!(exporter.export().unwrap().trailblazer_id, Some(TRAILBLAZER));
 }
 
 #[test]

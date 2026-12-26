@@ -16,6 +16,8 @@ pub struct OptimizerExporter {
     pub(super) initialized: bool,
     pub(super) uid: Option<u32>,
     pub(super) trailblazer: Option<&'static str>,
+    /// The Trailblazer's character id, kept alongside its name for the warp database
+    pub(super) trailblazer_id: Option<u32>,
     pub(super) banners: HashMap<u32, BannerInfo>,
     pub(super) gacha: GachaFunds,
     pub(super) materials: BTreeMap<u32, Material>,
@@ -47,6 +49,7 @@ impl OptimizerExporter {
             initialized: false,
             uid: None,
             trailblazer: None,
+            trailblazer_id: None,
             banners: HashMap::new(),
             gacha: GachaFunds::default(),
             materials: BTreeMap::new(),
@@ -68,6 +71,12 @@ impl OptimizerExporter {
     /// Which trailblazer the account plays, once it is known
     pub fn trailblazer(&self) -> Option<&'static str> {
         self.trailblazer
+    }
+
+    /// The trailblazer's character id, once it is known — the warp database keeps it, clients
+    /// resolve it from their game data
+    pub fn trailblazer_id(&self) -> Option<u32> {
+        self.trailblazer_id
     }
 
     pub fn gacha_funds(&self) -> GachaFunds {
@@ -111,6 +120,7 @@ impl OptimizerExporter {
         self.initialized = false;
         self.uid = None;
         self.trailblazer = None;
+        self.trailblazer_id = None;
         self.banners.clear();
         self.gacha = GachaFunds::default();
         self.materials.clear();
@@ -288,6 +298,7 @@ impl OptimizerExporter {
             relics: self.relics.values().cloned().collect(),
             characters: self.characters.values().cloned().collect(),
             recon_relics: self.recon_relics.clone(),
+            trailblazer_id: self.trailblazer_id,
         };
 
         Some(export)
