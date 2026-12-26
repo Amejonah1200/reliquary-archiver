@@ -28,16 +28,19 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::{debug, error, info, warn};
 
 use crate::accounts::{Captured, SharedManager};
+use crate::warps::Pool;
 #[cfg(feature = "art")]
 use crate::warps::art::{ArtCache, BannerArt, Layer, Manifest, Surface, Weight};
+// The item ids the tests seed the bags with
+#[cfg(test)]
+use crate::warps::item;
 use crate::warps::service::Command::{self, ImportCsv, ImportSrs};
 use crate::warps::service::{
     AccountJson, FundsJson, GachaStandingJson, PullJson, WarpEvent, WarpService, banner_json, banners_json, export_csv_from_pulls,
-    gacha_json, gacha_stats_json, json_from_pulls, status_json,
+    gacha_json, json_from_pulls, status_json,
 };
 use crate::warps::stats::{Correction, Outcome, Place};
 use crate::warps::store::HeldAccount;
-use crate::warps::{Pool, item};
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -264,7 +267,6 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}/export", get(export_handler))
         .route("/accounts/{uid}/inventory", get(inventory_handler))
         .route("/accounts/{uid}/gacha", get(gacha_handler))
-        .route("/accounts/{uid}/gacha/stats", get(gacha_stats_handler))
         .route("/accounts/{uid}/gacha/corrections", put(corrections_handler))
         .route("/accounts/{uid}/gacha/pulls", get(pulls_json_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/gacha/pulls/csv", get(pulls_download_handler))
@@ -566,16 +568,6 @@ async fn funds_of(state: &WebSocketServerState, uid: u32) -> Result<FundsJson, S
     })
 }
 
-/// How many of a stack the bag holds, or none when the bag doesn't hold it
-#[cfg(feature = "warps")]
-fn bag_count(materials: &[Material], id: u32) -> u32 {
-    materials
-        .iter()
-        .find(|material| material.id == id)
-        .map(|material| material.count)
-        .unwrap_or(0)
-}
-
 /// What a `GET /accounts/{uid}/inventory` request may ask to narrow the bag by
 #[cfg(feature = "warps")]
 #[derive(Deserialize)]
@@ -633,28 +625,66 @@ async fn inventory_handler(
     }
 }
 
-/// The account's gacha standing and the resources warps are bought with, as `GET /accounts/{uid}/gacha`
-/// serves it — a warp planner's entire need, standing alone
+/// The account's gacha standing and record, and the resources warps are bought with, as
+/// `GET /accounts/{uid}/gacha` serves it — a warp planner's entire need, standing alone
 #[cfg(feature = "warps")]
 #[derive(Serialize)]
 struct GachaJson {
     uid: u32,
-    funds: GachaFunds,
-    /// Star Rail Special Pass, material 102
-    pass_tickets: u32,
-    /// Undying Starlight, material 252 — the planner converts it to passes at 20:1 itself
-    starlight: u32,
+    funds: FundsJson,
     #[serde(flatten)]
     standing: GachaStandingJson,
 }
 
-/// How the account's warps stand: each pool's pity and guarantees over the whole history, the
-/// banner each belongs to, and the resources warps are bought with. Unlike `/inventory` it never
-/// 404s — an account with no warps on record stands at nothing, which is an answer
+/// What a `GET /accounts/{uid}/gacha` request may ask to narrow the pools by
 #[cfg(feature = "warps")]
-async fn gacha_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+#[derive(Deserialize)]
+struct GachaQuery {
+    /// Only the warps of these warp types, comma separated
+    gacha_type: Option<String>,
+}
+
+/// What `gacha_type` asked for: the warp types to keep, or `None` for no narrowing. An empty list,
+/// like no list at all, asks for no narrowing; a type the game doesn't number is the error's text
+#[cfg(feature = "warps")]
+fn gacha_type_filter(gacha_type: Option<&str>) -> Result<Option<Vec<u32>>, String> {
+    let Some(gacha_type) = gacha_type else { return Ok(None) };
+    let mut types = Vec::new();
+    for part in gacha_type.split(',').map(str::trim) {
+        if part.is_empty() {
+            continue;
+        }
+        let gacha_type: u32 = part.parse().map_err(|_| format!("'{part}' isn't a warp type"))?;
+        if Pool::from_gacha_type(gacha_type).is_none() {
+            return Err(format!("{gacha_type} isn't a warp type"));
+        }
+        types.push(gacha_type);
+    }
+    Ok((!types.is_empty()).then_some(types))
+}
+
+/// How the account's warps stand: each pool's pity, guarantees and record over the whole history,
+/// and the resources warps are bought with. `gacha_type` narrows the pools. Unlike `/inventory` it
+/// never 404s — an account with no warps on record stands at nothing, which is an answer
+#[cfg(feature = "warps")]
+async fn gacha_handler(
+    Path(uid): Path<u32>,
+    Query(query): Query<GachaQuery>,
+    Extension(state): Extension<Arc<WebSocketServerState>>,
+) -> axum::response::Response {
+    let wanted = match gacha_type_filter(query.gacha_type.as_deref()) {
+        Ok(wanted) => wanted,
+        Err(reason) => return error(StatusCode::BAD_REQUEST, reason),
+    };
     match gacha_answer(&state, uid).await {
-        Ok(answer) => Json(answer).into_response(),
+        Ok(mut answer) => {
+            // The funds, the unconfirmed count and the request counter are the account's own and
+            // stand whole whatever the query narrows
+            if let Some(types) = wanted {
+                answer.standing.pools.retain(|pool| types.contains(&pool.gacha_type));
+            }
+            Json(answer).into_response()
+        }
         Err(reason) => error(StatusCode::INTERNAL_SERVER_ERROR, reason),
     }
 }
@@ -666,40 +696,13 @@ async fn gacha_answer(state: &WebSocketServerState, uid: u32) -> Result<GachaJso
     let standing = {
         let Some(service) = &state.warp_service else { todo!() };
         let store = service.store.lock().await;
-        gacha_json(&store, uid, Timestamp::now()).map_err(|err| err.to_string())?
-    };
-    let holdings = match holdings(state, uid).await {
-        Ok(holdings) => holdings,
-        Err(err) => return Err(err),
-    };
-    let (funds, pass_tickets, starlight) = match holdings {
-        Some(holdings) => (
-            holdings.funds,
-            bag_count(&holdings.materials, item::SPECIAL_PASS),
-            bag_count(&holdings.materials, item::UNDYING_STARLIGHT),
-        ),
-        None => (GachaFunds::default(), 0, 0),
+        gacha_json(&store, uid).map_err(|err| err.to_string())?
     };
     Ok(GachaJson {
         uid,
-        funds,
-        pass_tickets,
-        starlight,
+        funds: funds_of(state, uid).await?,
         standing,
     })
-}
-
-/// What the record says: each pool's average pity, 50/50 record, carried-in counters and whether
-/// the oldest pity may be short. The 5★ history and the standing aren't here — they're
-/// `/gacha/pulls` and `/gacha`
-#[cfg(feature = "warps")]
-async fn gacha_stats_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
-    let Some(service) = &state.warp_service else { todo!() };
-    let store = service.store.lock().await;
-    match gacha_stats_json(&store, uid) {
-        Ok(stats) => Json(stats).into_response(),
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
-    }
 }
 
 /// What a `PUT /accounts/{uid}/gacha/corrections` request says: the correction to pin to the
@@ -1962,9 +1965,17 @@ mod tests {
         assert!(headers.starts_with("http/1.1 200"), "{headers}");
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["uid"], serde_json::json!(UID));
-        assert_eq!(body["funds"], serde_json::json!({ "stellar_jade": 1234, "oneric_shards": 56 }));
-        assert_eq!(body["pass_tickets"], serde_json::json!(12));
-        assert_eq!(body["starlight"], serde_json::json!(41));
+        // The currencies as they are, and the passes and starlight the saved bag holds as stacks
+        assert_eq!(
+            body["funds"],
+            serde_json::json!({
+                "stellar_jade": 1234,
+                "oneric_shards": 56,
+                "standard_passes": 0,
+                "special_passes": 12,
+                "starlight": 41,
+            })
+        );
         // Character, light cone and standard stand whether they've been pulled on or not
         assert_eq!(
             body["pools"]
@@ -1984,12 +1995,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_gacha_stats_serve_what_the_record_says() {
+    async fn the_gacha_carries_the_record_beside_the_standing() {
+        use crate::accounts::MultiAccountManager;
+        use crate::warps::stats::POOL_START;
+        use crate::warps::{Pool, Pull, Sources};
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-gacha-record-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
+        {
+            let mut store = service.store.lock().await;
+            store
+                .merge_history(
+                    UID,
+                    &[Pull {
+                        id: Some(1_700_000_000_000_000_067),
+                        uid: UID,
+                        pool: Pool::Character,
+                        gacha_id: 2142,
+                        item_id: 1006,
+                        rarity: 5,
+                        time: crate::warps::from_second(1_700_000_000),
+                        request_no: None,
+                        batch_index: 0,
+                        sources: Sources::API,
+                        row: None,
+                    }],
+                    Sources::API,
+                )
+                .unwrap();
+            let row = store.pulls(UID).unwrap()[0].row.unwrap();
+            // The user said the counters were adjusted to before the pool's first pull, and how
+            // the 5 star's 50/50 went
+            store
+                .set_correction(UID, Pool::Character, POOL_START, Place::After, &Correction {
+                    pity5: Some(30),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .set_correction(UID, Pool::Character, row, Place::At, &Correction {
+                    outcome: Some(Outcome::Won),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/gacha"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["uid"], serde_json::json!(UID));
+        // Character, light cone and standard stand whether they've been pulled on or not
+        assert_eq!(
+            body["pools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pool| pool["gacha_type"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [11, 12, 1]
+        );
+        // The record rides each pool's standing: the one pull was a 5 star at pity 31, the
+        // user's adjusted start counting towards it, and the correction says the 50/50 was won
+        let character = &body["pools"][0];
+        assert_eq!(character["avg_pity5"], serde_json::json!(31.0));
+        assert_eq!(character["won5"], serde_json::json!(1));
+        assert_eq!(character["lost5"], serde_json::json!(0));
+        assert_eq!(character["won4"], serde_json::json!(0));
+        assert_eq!(character["lost4"], serde_json::json!(0));
+        assert_eq!(character["avg_pity4"], serde_json::Value::Null);
+        assert_eq!(
+            character["adjusted_start"],
+            serde_json::json!({ "pity5": 30, "pity4": null, "guarantee5": null, "guarantee4": null, "outcome": null })
+        );
+        assert_eq!(character["starts_unknown"], serde_json::json!(false));
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_gacha_narrows_its_pools_by_warp_type() {
         use crate::accounts::MultiAccountManager;
         use crate::warps::{Pool, Pull, Sources};
 
         const UID: u32 = 801234567;
-        let dir = std::env::temp_dir().join(format!("reliquary-archiver-gacha-stats-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-gacha-query-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let service = Arc::new(
             WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
@@ -2005,10 +2112,10 @@ mod tests {
                 &[Pull {
                     id: Some(1_700_000_000_000_000_067),
                     uid: UID,
-                    pool: Pool::Character,
-                    gacha_id: 2142,
-                    item_id: 1006,
-                    rarity: 5,
+                    pool: Pool::Standard,
+                    gacha_id: 1001,
+                    item_id: 20000,
+                    rarity: 3,
                     time: crate::warps::from_second(1_700_000_000),
                     request_no: None,
                     batch_index: 0,
@@ -2028,12 +2135,13 @@ mod tests {
             warp_service: Some(service.clone()),
         });
         let (port, stop) = serve(0, &state, &[]).await.unwrap();
+        let gacha = format!("/accounts/{UID}/gacha");
 
-        let (headers, body) = fetch(port, &format!("/accounts/{UID}/gacha/stats"), "").await;
+        // The query narrows the pools, and the account's own funds, unconfirmed count and request
+        // counter stand whole whatever it narrows
+        let (headers, body) = fetch(port, &format!("{gacha}?gacha_type=1,11"), "").await;
         assert!(headers.starts_with("http/1.1 200"), "{headers}");
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["uid"], serde_json::json!(UID));
-        // Character, light cone and standard stand whether they've been pulled on or not
         assert_eq!(
             body["pools"]
                 .as_array()
@@ -2041,13 +2149,19 @@ mod tests {
                 .iter()
                 .map(|pool| pool["gacha_type"].as_u64().unwrap())
                 .collect::<Vec<_>>(),
-            [11, 12, 1]
+            [11, 1]
         );
-        // The one pull was a 5 star at pity 1, nothing was said of what came before it, and the
-        // history doesn't reach back to the account's first warp
-        assert_eq!(body["pools"][0]["avg_pity5"], serde_json::json!(1.0));
-        assert_eq!(body["pools"][0]["carried_in"], serde_json::Value::Null);
-        assert_eq!(body["pools"][0]["starts_unknown"], serde_json::json!(true));
+        assert!(body["funds"].is_object());
+        assert_eq!(body["unconfirmed"], serde_json::json!(0));
+        assert_eq!(body["request_counter"], serde_json::Value::Null);
+
+        // A warp type the game doesn't number, and one that isn't a number, are refused
+        let (headers, body) = fetch(port, &format!("{gacha}?gacha_type=99"), "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!("99 isn't a warp type"));
+        let (headers, _) = fetch(port, &format!("{gacha}?gacha_type=many"), "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
 
         stop.abort();
         service.finish().await;
