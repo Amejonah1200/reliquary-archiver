@@ -17,7 +17,7 @@ use futures::io::Cursor;
 use futures::{AsyncWrite, AsyncWriteExt};
 use jiff::{SignedDuration, Timestamp};
 use reliquary_archiver::export::database::get_database;
-use reliquary_archiver::export::fribbels::CaptureEvent;
+use reliquary_archiver::export::fribbels::{CaptureEvent, GachaFunds, Material};
 use reliquary_archiver::export::tracking;
 #[cfg(feature = "metrics")]
 use reliquary_archiver::metrics;
@@ -34,8 +34,8 @@ use super::srs::{self, Profile};
 use super::stats::{
     Correction, Corrections, Outcome, Place, PoolStats, RecentPull, RecordedPull, pool_stats, recorded_outcomes, recorded_pulls,
 };
-use super::store::{AccountState, HeldAccount, KeyOrigin, Store, StoredBanner, StoredKey};
-use super::{Pool, Pull, Sources, csv, hour_of, shift};
+use super::store::{AccountState, KeyOrigin, Store, StoredBanner, StoredKey};
+use super::{Pool, Pull, Sources, csv, hour_of, item, shift};
 use crate::accounts::Captured;
 
 /// The game's history is filled in an hour at a time, the hour a pull's id names: its pulls show
@@ -1252,8 +1252,9 @@ fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
     })
 }
 
-/// An account as `GET /accounts` serves it: which account the archiver holds, who plays it, how
-/// much of its history it has, and how fresh it is
+/// An account as `GET /accounts` and `GET /accounts/{uid}` serve it: which account the archiver
+/// holds, who plays it, how much of its history it has, what it was bought with, and how fresh it
+/// is. The list and the profile are the same object
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AccountJson {
     pub uid: u32,
@@ -1261,58 +1262,15 @@ pub struct AccountJson {
     pub nickname: Option<String>,
     pub level: Option<u32>,
     pub world_level: Option<u32>,
-    /// The path it plays, as its last export says
-    pub trailblazer: Option<String>,
+    /// The Trailblazer's character id — 8000 and up, one per path and gender — which clients
+    /// resolve from their game data; null until a capture has recorded it
+    pub trailblazer: Option<u32>,
     /// How many pulls the archiver holds for the account
     pub pulls: usize,
     /// When its newest pull was made; null for an account with no pulls
     pub newest_pull: Option<Timestamp>,
-    /// The newest time anything was received of the account — a pull, a sync, a saved export, a
-    /// key; null when nothing records it
-    pub last_seen: Option<Timestamp>,
-}
-
-/// The accounts as `GET /accounts` serves them: every account the database holds anything of,
-/// those with pulls first by their newest pull, then the rest by when anything was last received
-/// of them, so a client can default to the first
-pub fn accounts_json(store: &Store) -> rusqlite::Result<Vec<AccountJson>> {
-    let mut held: Vec<HeldAccount> = store.held_accounts()?;
-    held.sort_by(|a, b| {
-        b.newest_pull
-            .cmp(&a.newest_pull)
-            .then_with(|| b.last_seen().cmp(&a.last_seen()))
-            .then_with(|| a.uid.cmp(&b.uid))
-    });
-    Ok(held
-        .into_iter()
-        .map(|held| {
-            let last_seen = held.last_seen();
-            AccountJson {
-                uid: held.uid,
-                nickname: held.nickname,
-                level: held.level,
-                world_level: held.world_level,
-                trailblazer: held.trailblazer,
-                pulls: held.pulls,
-                newest_pull: held.newest_pull,
-                last_seen,
-            }
-        })
-        .collect())
-}
-
-/// An account as `GET /accounts/{uid}` serves it: who plays it and how fresh what the archiver
-/// holds of it is. The pulls, the standing and the archiver's own state have names now —
-/// `/gacha/pulls`, `/gacha` and `/status`
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct AccountProfileJson {
-    pub uid: u32,
-    /// Who plays it, as its last login says; null until a login has been seen
-    pub nickname: Option<String>,
-    pub level: Option<u32>,
-    pub world_level: Option<u32>,
-    /// The path it plays, as its last export says
-    pub trailblazer: Option<String>,
+    /// What the account was bought with, from the live capture or the saved export
+    pub funds: FundsJson,
     /// The newest time anything was received of the account — a pull, a sync, a saved export, a
     /// key; null when nothing records it
     pub last_seen: Option<Timestamp>,
@@ -1320,22 +1278,40 @@ pub struct AccountProfileJson {
     pub last_export: Option<Timestamp>,
 }
 
-/// The account `uid` as `GET /accounts/{uid}` serves it, or `None` when the database holds
-/// nothing of it
-pub fn account_json(store: &Store, uid: u32) -> rusqlite::Result<Option<AccountProfileJson>> {
-    let Some(held) = store.held_accounts()?.into_iter().find(|held| held.uid == uid) else {
-        return Ok(None);
-    };
-    let last_seen = held.last_seen();
-    Ok(Some(AccountProfileJson {
-        uid: held.uid,
-        nickname: held.nickname,
-        level: held.level,
-        world_level: held.world_level,
-        trailblazer: held.trailblazer,
-        last_seen,
-        last_export: held.last_export,
-    }))
+/// What the account was bought with, as one object: the currencies the game counts, and the passes
+/// and starlight its bag holds
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct FundsJson {
+    pub stellar_jade: u32,
+    pub oneric_shards: u32,
+    /// Star Rail Pass, material 101 — for the standard and departure warps
+    pub standard_passes: u32,
+    /// Star Rail Special Pass, material 102 — for the event warps
+    pub special_passes: u32,
+    /// Undying Starlight, material 252 — the planner converts it to passes at 20:1 itself
+    pub starlight: u32,
+}
+
+impl FundsJson {
+    /// What the account was bought with, from the holdings the capture or the saved export has:
+    /// the currencies as they are, and the passes and starlight as stacks of the bag — zero apiece
+    /// when the bag doesn't hold them
+    pub fn from_holdings(funds: GachaFunds, materials: &[Material]) -> Self {
+        let count = |id: u32| {
+            materials
+                .iter()
+                .find(|material| material.id == id)
+                .map(|material| material.count)
+                .unwrap_or(0)
+        };
+        Self {
+            stellar_jade: funds.stellar_jade,
+            oneric_shards: funds.oneric_shards,
+            standard_passes: count(item::PASS),
+            special_passes: count(item::SPECIAL_PASS),
+            starlight: count(item::UNDYING_STARLIGHT),
+        }
+    }
 }
 
 /// Fetches the pools' new pulls, up to the first pool that fails, and why it failed. `progress`
@@ -2213,135 +2189,50 @@ mod tests {
     }
 
     #[test]
-    fn the_accounts_list_serves_who_has_history_and_how_fresh() {
-        const UID: u32 = 801234567;
-        let mut store = Store::open_in_memory().unwrap();
-        let pull = |uid: u32, id: i64, time: i64| Pull {
-            id: Some(id),
-            uid,
-            pool: Pool::Standard,
-            gacha_id: 1001,
-            item_id: 20000,
-            rarity: 3,
-            time: crate::warps::from_second(time),
-            request_no: None,
-            batch_index: 0,
-            sources: Sources::API,
-            row: None,
-        };
-        store
-            .merge_history(UID, &[pull(UID, 1700000000000000067, 1000)], Sources::API)
-            .unwrap();
-        // Another account with a newer pull, and one only a key makes known
-        store
-            .merge_history(UID + 1, &[pull(UID + 1, 1700000000000000068, 2000)], Sources::API)
-            .unwrap();
-        store
-            .set_authkey(
-                UID + 2,
-                &HistoryKey::for_account(UID + 2, "secret".into()),
-                KeyOrigin::Link,
-                crate::warps::from_second(3000),
-            )
-            .unwrap();
-        // A login makes the account's identity known to the list
-        store
-            .set_account_info(UID, &fribbels::AccountInfo {
-                nickname: "Amejonah".into(),
-                level: 65,
-                world_level: 6,
-            })
-            .unwrap();
-
-        let accounts = accounts_json(&store).unwrap();
-        // Those with pulls first, the newest pull's first; the key-known account last
-        assert_eq!(accounts.iter().map(|account| account.uid).collect::<Vec<_>>(), vec![
-            UID + 1,
-            UID,
-            UID + 2
-        ]);
-        // The identity fields ride along, null where nothing has said them
-        assert_eq!(
-            (
-                accounts[1].nickname.as_deref(),
-                accounts[1].level,
-                accounts[1].world_level,
-                accounts[1].trailblazer.as_deref(),
-            ),
-            (Some("Amejonah"), Some(65), Some(6), None)
+    fn the_funds_are_the_currencies_as_they_are_and_the_passes_and_starlight_the_bag_holds() {
+        let materials = [
+            Material {
+                id: 2,
+                name: "Credit".into(),
+                count: 50,
+                expire_time: None,
+            },
+            Material {
+                id: item::PASS,
+                name: "Pass".into(),
+                count: 7,
+                expire_time: None,
+            },
+            Material {
+                id: item::SPECIAL_PASS,
+                name: "Special Pass".into(),
+                count: 12,
+                expire_time: None,
+            },
+            Material {
+                id: item::UNDYING_STARLIGHT,
+                name: "Undying Starlight".into(),
+                count: 41,
+                expire_time: None,
+            },
+        ];
+        let funds = FundsJson::from_holdings(
+            GachaFunds {
+                stellar_jade: 100,
+                oneric_shards: 5,
+            },
+            &materials,
         );
-        assert_eq!(accounts[0].nickname, None);
-        assert_eq!(
-            (accounts[0].pulls, accounts[0].newest_pull, accounts[0].last_seen),
-            (1, Some(crate::warps::from_second(2000)), Some(crate::warps::from_second(2000)))
-        );
-        assert_eq!((accounts[2].pulls, accounts[2].newest_pull), (0, None));
-        assert_eq!(accounts[2].last_seen, Some(crate::warps::from_second(3000)));
+        assert_eq!(funds, FundsJson {
+            stellar_jade: 100,
+            oneric_shards: 5,
+            standard_passes: 7,
+            special_passes: 12,
+            starlight: 41,
+        });
 
-        // The uid is a number and the times RFC 3339 in UTC, as the wishlist lays them out
-        let json = serde_json::to_value(&accounts).unwrap();
-        assert_eq!(json[0]["uid"], serde_json::json!(UID + 1));
-        assert_eq!(json[0]["newest_pull"], serde_json::json!("1970-01-01T00:33:20Z"));
-        assert_eq!(json[2]["newest_pull"], serde_json::Value::Null);
-        assert_eq!(json[1]["nickname"], serde_json::json!("Amejonah"));
-        assert_eq!(json[0]["nickname"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn the_account_serves_its_profile_and_how_fresh_it_is() {
-        const UID: u32 = 801234567;
-        let mut store = Store::open_in_memory().unwrap();
-        let pull = |gacha_id: u32, id: i64, time: i64| Pull {
-            id: Some(id),
-            uid: UID,
-            pool: Pool::from_gacha_id(gacha_id).unwrap(),
-            gacha_id,
-            item_id: 20000,
-            rarity: 3,
-            time: crate::warps::from_second(time),
-            request_no: None,
-            batch_index: 0,
-            sources: Sources::API,
-            row: None,
-        };
-        store
-            .merge_history(
-                UID,
-                &[pull(1001, 1700000000000000067, 1000), pull(2142, 1700000000000000167, 1001)],
-                Sources::API,
-            )
-            .unwrap();
-        store
-            .set_account_info(UID, &fribbels::AccountInfo {
-                nickname: "Trailblazer".into(),
-                level: 60,
-                world_level: 6,
-            })
-            .unwrap();
-        store.set_synced(UID, crate::warps::from_second(2000), None).unwrap();
-        store
-            .set_currency(
-                UID,
-                fribbels::GachaFunds {
-                    stellar_jade: 100,
-                    oneric_shards: 5,
-                },
-                crate::warps::from_second(1500),
-            )
-            .unwrap();
-
-        let profile = account_json(&store, UID).unwrap().unwrap();
-        assert_eq!(profile.uid, UID);
-        assert_eq!(profile.nickname.as_deref(), Some("Trailblazer"));
-        assert_eq!((profile.level, profile.world_level), (Some(60), Some(6)));
-        assert_eq!(profile.trailblazer, None);
-        // The newest time anything was received of it — the sync, newer than the pulls and the
-        // export the balance moved after
-        assert_eq!(profile.last_seen, Some(crate::warps::from_second(2000)));
-        assert_eq!(profile.last_export, Some(crate::warps::from_second(1500)));
-
-        // An account the database holds nothing of serves nothing
-        assert!(account_json(&store, UID + 3).unwrap().is_none());
+        // An empty bag holds no passes and no starlight, and the currencies stand as they are
+        assert_eq!(FundsJson::from_holdings(GachaFunds::default(), &[]), FundsJson::default());
     }
 
     #[test]

@@ -32,10 +32,11 @@ use crate::accounts::{Captured, SharedManager};
 use crate::warps::art::{ArtCache, BannerArt, Layer, Manifest, Surface, Weight};
 use crate::warps::service::Command::{self, ImportCsv, ImportSrs};
 use crate::warps::service::{
-    GachaStandingJson, PullJson, WarpEvent, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls,
+    AccountJson, FundsJson, GachaStandingJson, PullJson, WarpEvent, WarpService, banner_json, banners_json, export_csv_from_pulls,
     gacha_json, gacha_stats_json, json_from_pulls, status_json,
 };
 use crate::warps::stats::{Correction, Outcome, Place};
+use crate::warps::store::HeldAccount;
 use crate::warps::{Pool, item};
 
 /// Why the server could not start
@@ -370,29 +371,73 @@ async fn ws_handler(ws: WebSocketUpgrade, Extension(state): Extension<Arc<WebSoc
     ws.on_upgrade(|socket| handle_socket(socket, state))
 }
 
-/// The accounts the database holds, each with how much history it has and how fresh it is: those
-/// with pulls first, the newest pull's first, so a client can default to the first
+/// The account the database holds as the accounts endpoints serve it: who plays it, how much of
+/// its history there is, what it was bought with, and how fresh it is
 #[cfg(feature = "warps")]
-async fn accounts_handler(Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
-    let Some(service) = &state.warp_service else { todo!() };
-    let store = service.store.lock().await;
-    match accounts_json(&store) {
-        Ok(accounts) => Json(accounts).into_response(),
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
+fn account_of(held: HeldAccount, funds: FundsJson) -> AccountJson {
+    AccountJson {
+        uid: held.uid,
+        level: held.level,
+        world_level: held.world_level,
+        trailblazer: held.trailblazer_id,
+        pulls: held.pulls,
+        newest_pull: held.newest_pull,
+        funds,
+        // Borrowed before the nickname moves out
+        last_seen: held.last_seen(),
+        last_export: held.last_export,
+        nickname: held.nickname,
     }
 }
 
-/// One account: who plays it and how fresh what the archiver holds of it is. 404 when the
-/// database holds nothing of it
+/// The accounts the database holds, each with how much history it has, what it was bought with and
+/// how fresh it is: those with pulls first, the newest pull's first, so a client can default to
+/// the first
+#[cfg(feature = "warps")]
+async fn accounts_handler(Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = &state.warp_service else { todo!() };
+    // Who the database holds, read before any holdings are — reading holdings locks the store
+    // itself, and holding the lock here would deadlock on the first account
+    let mut held = match service.store.lock().await.held_accounts() {
+        Ok(held) => held,
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    held.sort_by(|a, b| {
+        b.newest_pull
+            .cmp(&a.newest_pull)
+            .then_with(|| b.last_seen().cmp(&a.last_seen()))
+            .then_with(|| a.uid.cmp(&b.uid))
+    });
+    let mut accounts = Vec::with_capacity(held.len());
+    for held in held {
+        let funds = match funds_of(&state, held.uid).await {
+            Ok(funds) => funds,
+            Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        };
+        accounts.push(account_of(held, funds));
+    }
+    Json(accounts).into_response()
+}
+
+/// One account: who plays it, what it was bought with and how fresh what the archiver holds of it
+/// is. 404 when the database holds nothing of it
 #[cfg(feature = "warps")]
 async fn account_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
-    let store = service.store.lock().await;
-    match account_json(&store, uid) {
-        Ok(Some(account)) => Json(account).into_response(),
-        Ok(None) => error(StatusCode::NOT_FOUND, "the archiver holds nothing of that account"),
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
-    }
+    let held = match service.store.lock().await.held_accounts() {
+        Ok(held) => held.into_iter().find(|held| held.uid == uid),
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let Some(held) = held else {
+        return error(StatusCode::NOT_FOUND, "the archiver holds nothing of that account");
+    };
+    // The holdings are read after the lookup and never under the store's lock — reading them
+    // locks the store themselves
+    let funds = match funds_of(&state, uid).await {
+        Ok(funds) => funds,
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    Json(account_of(held, funds)).into_response()
 }
 
 /// The account's fribbels export, made on demand: the capture's fresh one while the account is
@@ -508,6 +553,17 @@ async fn holdings(state: &WebSocketServerState, uid: u32) -> Result<Option<Holdi
         materials: saved.materials,
         updated,
     }))
+}
+
+/// What the account was bought with, from the live capture's view while the account is connected
+/// and its export is complete, else from the export the database saved; zero apiece when the
+/// archiver holds neither
+#[cfg(feature = "warps")]
+async fn funds_of(state: &WebSocketServerState, uid: u32) -> Result<FundsJson, String> {
+    Ok(match holdings(state, uid).await? {
+        Some(holdings) => FundsJson::from_holdings(holdings.funds, &holdings.materials),
+        None => FundsJson::default(),
+    })
 }
 
 /// How many of a stack the bag holds, or none when the bag doesn't hold it
@@ -1508,6 +1564,329 @@ mod tests {
         // An account no export was saved of serves nothing
         let (headers, _) = fetch(port, &format!("/accounts/{}/inventory", UID + 1), "").await;
         assert!(headers.starts_with("http/1.1 404"), "{headers}");
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_accounts_list_serves_who_has_history_and_how_fresh() {
+        use reliquary_archiver::export::fribbels::{AccountInfo, Export, GachaFunds, Material, Metadata};
+
+        use crate::accounts::MultiAccountManager;
+        use crate::warps::api::HistoryKey;
+        use crate::warps::store::KeyOrigin;
+        use crate::warps::{Pool, Pull, Sources};
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-accounts-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
+        let pull = |uid: u32, id: i64, time: i64| Pull {
+            id: Some(id),
+            uid,
+            pool: Pool::Standard,
+            gacha_id: 1001,
+            item_id: 20000,
+            rarity: 3,
+            time: crate::warps::from_second(time),
+            request_no: None,
+            batch_index: 0,
+            sources: Sources::API,
+            row: None,
+        };
+        {
+            let mut store = service.store.lock().await;
+            store
+                .merge_history(UID, &[pull(UID, 1700000000000000067, 1000)], Sources::API)
+                .unwrap();
+            // Another account with a newer pull, and one only a key makes known
+            store
+                .merge_history(UID + 1, &[pull(UID + 1, 1700000000000000068, 2000)], Sources::API)
+                .unwrap();
+            store
+                .set_authkey(
+                    UID + 2,
+                    &HistoryKey::for_account(UID + 2, "secret".into()),
+                    KeyOrigin::Link,
+                    crate::warps::from_second(3000),
+                )
+                .unwrap();
+            // A login makes the account's identity known to the list
+            store
+                .set_account_info(UID, &AccountInfo {
+                    nickname: "Amejonah".into(),
+                    level: 65,
+                    world_level: 6,
+                })
+                .unwrap();
+            // A capture's Trailblazer id is the account's own, not the export's name
+            store.set_trailblazer_id(UID + 1, 8005).unwrap();
+            // And a saved export's bag is what the account was bought with
+            store
+                .save_export(
+                    UID,
+                    &Export {
+                        source: "reliquary_archiver",
+                        build: "test",
+                        version: 4,
+                        metadata: Metadata {
+                            uid: Some(UID),
+                            trailblazer: Some("Stelle"),
+                        },
+                        gacha: GachaFunds {
+                            stellar_jade: 100,
+                            oneric_shards: 5,
+                        },
+                        materials: vec![
+                            Material {
+                                id: item::PASS,
+                                name: "Pass".into(),
+                                count: 7,
+                                expire_time: None,
+                            },
+                            Material {
+                                id: item::SPECIAL_PASS,
+                                name: "Special Pass".into(),
+                                count: 12,
+                                expire_time: None,
+                            },
+                            Material {
+                                id: item::UNDYING_STARLIGHT,
+                                name: "Undying Starlight".into(),
+                                count: 41,
+                                expire_time: None,
+                            },
+                        ],
+                        light_cones: vec![],
+                        relics: vec![],
+                        characters: vec![],
+                        recon_relics: vec![],
+                        trailblazer_id: None,
+                    },
+                    crate::warps::from_second(1500),
+                )
+                .unwrap();
+        }
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, "/accounts", "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        // Those with pulls first, the newest pull's first; the key-known account last
+        assert_eq!(
+            body.as_array()
+                .unwrap()
+                .iter()
+                .map(|account| account["uid"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [UID as u64 + 1, UID as u64, UID as u64 + 2]
+        );
+        // The identity fields ride along, null where nothing has said them, and the trailblazer is
+        // the capture's character id — the export's name stays out of the wire
+        assert_eq!(
+            (
+                &body[1]["nickname"],
+                &body[1]["level"],
+                &body[1]["world_level"],
+                &body[1]["trailblazer"],
+            ),
+            (
+                &serde_json::json!("Amejonah"),
+                &serde_json::json!(65),
+                &serde_json::json!(6),
+                &serde_json::json!(null),
+            )
+        );
+        assert_eq!(body[0]["trailblazer"], serde_json::json!(8005));
+        // The funds are the currencies as they are and the passes and starlight the saved bag
+        // holds; an account with no export was bought with nothing the archiver can see
+        assert_eq!(
+            body[1]["funds"],
+            serde_json::json!({
+                "stellar_jade": 100,
+                "oneric_shards": 5,
+                "standard_passes": 7,
+                "special_passes": 12,
+                "starlight": 41,
+            })
+        );
+        assert_eq!(
+            body[0]["funds"],
+            serde_json::json!({
+                "stellar_jade": 0,
+                "oneric_shards": 0,
+                "standard_passes": 0,
+                "special_passes": 0,
+                "starlight": 0,
+            })
+        );
+        // The counts, and the times as RFC 3339 in UTC: the newest pull's account, and the one
+        // whose only record is a key
+        assert_eq!(
+            (
+                &body[0]["pulls"],
+                &body[0]["newest_pull"],
+                &body[0]["last_seen"],
+                &body[0]["last_export"],
+            ),
+            (
+                &serde_json::json!(1),
+                &serde_json::json!("1970-01-01T00:33:20Z"),
+                &serde_json::json!("1970-01-01T00:33:20Z"),
+                &serde_json::json!(null),
+            )
+        );
+        assert_eq!(body[2]["last_seen"], serde_json::json!("1970-01-01T00:50:00Z"));
+        // The uid is a number
+        assert_eq!(body[0]["uid"], serde_json::json!(UID + 1));
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_account_serves_its_profile_and_how_fresh_it_is() {
+        use reliquary_archiver::export::fribbels::{AccountInfo, Export, GachaFunds, Material, Metadata};
+
+        use crate::accounts::MultiAccountManager;
+        use crate::warps::{Pool, Pull, Sources};
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-account-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
+        {
+            let mut store = service.store.lock().await;
+            let pull = |id: i64, time: i64| Pull {
+                id: Some(id),
+                uid: UID,
+                pool: Pool::Standard,
+                gacha_id: 1001,
+                item_id: 20000,
+                rarity: 3,
+                time: crate::warps::from_second(time),
+                request_no: None,
+                batch_index: 0,
+                sources: Sources::API,
+                row: None,
+            };
+            store
+                .merge_history(
+                    UID,
+                    &[pull(1700000000000000067, 1000), pull(1700000000000000167, 1001)],
+                    Sources::API,
+                )
+                .unwrap();
+            store
+                .set_account_info(UID, &AccountInfo {
+                    nickname: "Trailblazer".into(),
+                    level: 60,
+                    world_level: 6,
+                })
+                .unwrap();
+            store.set_synced(UID, crate::warps::from_second(2000), None).unwrap();
+            store.set_trailblazer_id(UID, 8001).unwrap();
+            store
+                .save_export(
+                    UID,
+                    &Export {
+                        source: "reliquary_archiver",
+                        build: "test",
+                        version: 4,
+                        metadata: Metadata {
+                            uid: Some(UID),
+                            trailblazer: Some("Stelle"),
+                        },
+                        gacha: GachaFunds {
+                            stellar_jade: 100,
+                            oneric_shards: 5,
+                        },
+                        materials: vec![
+                            Material {
+                                id: item::SPECIAL_PASS,
+                                name: "Special Pass".into(),
+                                count: 12,
+                                expire_time: None,
+                            },
+                            Material {
+                                id: item::UNDYING_STARLIGHT,
+                                name: "Undying Starlight".into(),
+                                count: 41,
+                                expire_time: None,
+                            },
+                        ],
+                        light_cones: vec![],
+                        relics: vec![],
+                        characters: vec![],
+                        recon_relics: vec![],
+                        trailblazer_id: None,
+                    },
+                    crate::warps::from_second(1500),
+                )
+                .unwrap();
+        }
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["uid"], serde_json::json!(UID));
+        assert_eq!(body["nickname"], serde_json::json!("Trailblazer"));
+        assert_eq!(body["level"], serde_json::json!(60));
+        assert_eq!(body["world_level"], serde_json::json!(6));
+        // The trailblazer is the capture's character id, not the export's name
+        assert_eq!(body["trailblazer"], serde_json::json!(8001));
+        assert_eq!(body["pulls"], serde_json::json!(2));
+        assert_eq!(body["newest_pull"], serde_json::json!("1970-01-01T00:16:41Z"));
+        assert_eq!(
+            body["funds"],
+            serde_json::json!({
+                "stellar_jade": 100,
+                "oneric_shards": 5,
+                "standard_passes": 0,
+                "special_passes": 12,
+                "starlight": 41,
+            })
+        );
+        // The newest time anything was received of it — the sync, newer than the pulls and the
+        // export the balance moved after
+        assert_eq!(body["last_seen"], serde_json::json!("1970-01-01T00:33:20Z"));
+        assert_eq!(body["last_export"], serde_json::json!("1970-01-01T00:25:00Z"));
+
+        // An account the database holds nothing of serves nothing
+        let (headers, body) = fetch(port, &format!("/accounts/{}", UID + 3), "").await;
+        assert!(headers.starts_with("http/1.1 404"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!("the archiver holds nothing of that account"));
 
         stop.abort();
         service.finish().await;

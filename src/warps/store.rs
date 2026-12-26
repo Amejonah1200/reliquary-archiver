@@ -1653,7 +1653,7 @@ mod tests {
 
     #[test]
     fn the_trailblazer_id_is_kept_in_the_accounts_own_column() {
-        let mut store = Store::open_in_memory().unwrap();
+        let store = Store::open_in_memory().unwrap();
         // A key alone makes the account known, without any trailblazer id of it
         let uid = UID + 5;
         store
