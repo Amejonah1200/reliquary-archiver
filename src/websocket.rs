@@ -61,6 +61,44 @@ impl Display for ServerError {
 
 impl Error for ServerError {}
 
+/// Every error the server answers with is a status code and this body — `{"error": "<message>"}` —
+/// never a bare string, so a client parses an error the same way wherever it comes from
+fn error(status: StatusCode, message: impl Display) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": message.to_string() }))).into_response()
+}
+
+/// What an address no route answers with, like every other error a JSON body
+async fn not_found_handler() -> axum::response::Response {
+    error(StatusCode::NOT_FOUND, "the archiver has no route at that address")
+}
+
+/// Keeps axum's own rejections — a body that isn't the JSON a route asked for, a path param that
+/// isn't a number, a query that won't parse — from answering with a bare string: whatever error
+/// body isn't already JSON is wrapped in the `{"error": …}` the API answers with. It sits inside the
+/// compression layer, so it reads the body before it's compressed
+async fn json_error_bodies(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let res = next.run(req).await;
+    let status = res.status();
+    let is_json = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|content_type| content_type.to_str().ok())
+        .is_some_and(|content_type| content_type.starts_with("application/json"));
+    if !status.is_client_error() && !status.is_server_error() || is_json {
+        return res;
+    }
+    let (parts, body) = res.into_parts();
+    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap_or_default();
+    let message = String::from_utf8_lossy(&bytes);
+    let message = message.trim();
+    let message = if message.is_empty() {
+        status.canonical_reason().unwrap_or("the request failed")
+    } else {
+        message
+    };
+    error(parts.status, message)
+}
+
 struct WebSocketServerState {
     manager: SharedManager,
     /// What the capture learns, as whoever runs it hands it on
@@ -68,6 +106,8 @@ struct WebSocketServerState {
     selected_account_rx: watch::Receiver<Option<u32>>,
     /// How many clients are connected
     client_count: watch::Sender<usize>,
+    /// When the server started, which the liveness answer's uptime counts from
+    started: std::time::Instant,
     /// Who keeps the warp history, when the capture is keeping it. Commands are queued by the
     /// service itself, so nothing here holds a lock while it waits for one.
     #[cfg(feature = "warps")]
@@ -137,6 +177,7 @@ pub async fn start_websocket_server(
         captures,
         selected_account_rx,
         client_count: watch::channel(0).0,
+        started: std::time::Instant::now(),
         #[cfg(feature = "warps")]
         warp_service,
     });
@@ -168,6 +209,7 @@ pub fn start_dynamic_websocket_server(
         captures,
         selected_account_rx,
         client_count,
+        started: std::time::Instant::now(),
     });
 
     tokio::spawn(async move {
@@ -212,7 +254,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
     })?;
     let local_addr = listener.local_addr().map_err(|e| ServerError::Other(e.to_string()))?;
 
-    let service = Router::new().route("/", get((StatusCode::OK, "OK")));
+    let service = Router::new().route("/", get(liveness_handler));
     #[cfg(feature = "metrics")]
     let service = service.route("/metrics", get(metrics_handler));
     #[cfg(feature = "warps")]
@@ -236,8 +278,12 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/info/art/items/{item}", get(item_icon_handler));
     let service = service
         .route("/ws", get(ws_handler))
+        .fallback(not_found_handler)
         .layer(Extension(state.clone()))
         .layer(cors_layer(cors_origins))
+        // Inside the compression layer, so it reads an error's body before it's compressed, and
+        // wraps whatever isn't already JSON — axum's rejections above all — in `{"error": …}`
+        .layer(axum::middleware::from_fn(json_error_bodies))
         // Compresses the answers for the clients whose `accept-encoding` accepts gzip or deflate,
         // and leaves the rest alone — including the WebSocket handshake, which has no body to
         // compress, and the answers too small or already compressed to be worth it
@@ -274,6 +320,43 @@ fn cors_layer(cors_origins: &[String]) -> CorsLayer {
     layer.allow_origin(allowed)
 }
 
+/// What `GET /` answers: that the server is up, which version it is and how long it's been, and
+/// which halves this build compiled in, so a client knows which routes can answer
+#[derive(Serialize)]
+struct LivenessJson {
+    /// `"ok"` whenever the server answers — reaching it at all is the liveness
+    status: &'static str,
+    version: &'static str,
+    uptime_seconds: u64,
+    features: LivenessFeatures,
+}
+
+/// Which halves this build compiled in
+#[derive(Serialize)]
+struct LivenessFeatures {
+    warps: bool,
+    art: bool,
+    metrics: bool,
+    /// The capture the server rides on: this module only exists with it, so it's always true
+    stream: bool,
+}
+
+/// A liveness answer, as JSON
+async fn liveness_handler(Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    Json(LivenessJson {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+        uptime_seconds: state.started.elapsed().as_secs(),
+        features: LivenessFeatures {
+            warps: cfg!(feature = "warps"),
+            art: cfg!(feature = "art"),
+            metrics: cfg!(feature = "metrics"),
+            stream: true,
+        },
+    })
+    .into_response()
+}
+
 /// Everything counted so far, in the text format Prometheus scrapes. The route is only there when
 /// the `metrics` feature is built in, since without it nothing is counted to serve.
 #[cfg(feature = "metrics")]
@@ -296,7 +379,7 @@ async fn accounts_handler(Extension(state): Extension<Arc<WebSocketServerState>>
     let store = service.store.lock().await;
     match accounts_json(&store) {
         Ok(accounts) => Json(accounts).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
@@ -308,8 +391,8 @@ async fn account_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<W
     let store = service.store.lock().await;
     match account_json(&store, uid) {
         Ok(Some(account)) => Json(account).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "the archiver holds nothing of that account").into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "the archiver holds nothing of that account"),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
@@ -331,7 +414,7 @@ async fn export_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<We
     .await
     {
         Ok(export) => export,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     if let Some(export) = live {
         return Json(export).into_response();
@@ -343,8 +426,8 @@ async fn export_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<We
             .body(axum::body::Body::from(export))
             .expect("that's a valid header")
             .into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "the archiver holds no export of that account").into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "the archiver holds no export of that account"),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
@@ -450,8 +533,8 @@ async fn inventory_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc
             updated: holdings.updated,
         })
         .into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "the archiver holds no export of that account").into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "the archiver holds no export of that account"),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
@@ -477,22 +560,22 @@ struct GachaJson {
 async fn gacha_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     match gacha_answer(&state, uid).await {
         Ok(answer) => Json(answer).into_response(),
-        Err((code, reason)) => (code, reason).into_response(),
+        Err(reason) => error(StatusCode::INTERNAL_SERVER_ERROR, reason),
     }
 }
 
 /// The account's `/gacha` answer: its standing and the resources warps are bought with, served
 /// together so a warp planner's need stands alone
 #[cfg(feature = "warps")]
-async fn gacha_answer(state: &WebSocketServerState, uid: u32) -> Result<GachaJson, (StatusCode, String)> {
+async fn gacha_answer(state: &WebSocketServerState, uid: u32) -> Result<GachaJson, String> {
     let standing = {
         let Some(service) = &state.warp_service else { todo!() };
         let store = service.store.lock().await;
-        gacha_json(&store, uid, Timestamp::now()).map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+        gacha_json(&store, uid, Timestamp::now()).map_err(|err| err.to_string())?
     };
     let holdings = match holdings(state, uid).await {
         Ok(holdings) => holdings,
-        Err(err) => return Err((StatusCode::INTERNAL_SERVER_ERROR, err)),
+        Err(err) => return Err(err),
     };
     let (funds, pass_tickets, starlight) = match holdings {
         Some(holdings) => (
@@ -520,7 +603,7 @@ async fn gacha_stats_handler(Path(uid): Path<u32>, Extension(state): Extension<A
     let store = service.store.lock().await;
     match gacha_stats_json(&store, uid) {
         Ok(stats) => Json(stats).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
@@ -578,10 +661,10 @@ async fn corrections_handler(
 ) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
     let Some(pool) = Pool::from_gacha_type(request.gacha_type) else {
-        return (StatusCode::BAD_REQUEST, format!("{} isn't a warp type", request.gacha_type)).into_response();
+        return error(StatusCode::BAD_REQUEST, format!("{} isn't a warp type", request.gacha_type));
     };
     if request.anchor < 0 {
-        return (StatusCode::BAD_REQUEST, "a correction is pinned to a pull's row, or 0 for before the pool's first pull").into_response();
+        return error(StatusCode::BAD_REQUEST, "a correction is pinned to a pull's row, or 0 for before the pool's first pull");
     }
     let correction = Correction {
         pity5: request.pity5,
@@ -599,11 +682,11 @@ async fn corrections_handler(
         PlaceRequest::After => Place::After,
     };
     if let Err(e) = service.correct(uid, pool, request.anchor, place, &correction).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        return error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     match gacha_answer(&state, uid).await {
         Ok(answer) => Json(answer).into_response(),
-        Err((code, reason)) => (code, reason).into_response(),
+        Err(reason) => error(StatusCode::INTERNAL_SERVER_ERROR, reason),
     }
 }
 
@@ -612,7 +695,7 @@ async fn pulls_upload_handler(
     Path(uid): Path<u32>,
     Extension(state): Extension<Arc<WebSocketServerState>>,
     mut multipart: Multipart,
-) -> impl axum::response::IntoResponse {
+) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
 
     let mut uploading = false;
@@ -620,7 +703,7 @@ async fn pulls_upload_handler(
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Err(err) => {
-                return (StatusCode::BAD_REQUEST, format!("error while reading multipart body: {}", err));
+                return error(StatusCode::BAD_REQUEST, format!("error while reading multipart body: {}", err));
             }
             Ok(None) => break,
         };
@@ -637,10 +720,7 @@ async fn pulls_upload_handler(
             SRS
         } else {
             debug!(file = name, "the upload is not a warp history the imports read");
-            return (
-                StatusCode::BAD_REQUEST,
-                ".csv file or starrailstation-backup_YYYY-MM-DD.dat file".to_string(),
-            );
+            return error(StatusCode::BAD_REQUEST, ".csv file or starrailstation-backup_YYYY-MM-DD.dat file");
         };
         let mut read = field
             .map_err(|e| std::io::Error::new(ErrorKind::Other, BoxError::from(e)))
@@ -659,12 +739,9 @@ async fn pulls_upload_handler(
         uploading = true;
     }
     if uploading {
-        (StatusCode::CREATED, "Uploading...".to_string())
+        (StatusCode::CREATED, "Uploading...".to_string()).into_response()
     } else {
-        (
-            StatusCode::BAD_REQUEST,
-            ".csv file or starrailstation-backup_YYYY-MM-DD.dat file".to_string(),
-        )
+        error(StatusCode::BAD_REQUEST, ".csv file or starrailstation-backup_YYYY-MM-DD.dat file")
     }
 }
 
@@ -785,14 +862,14 @@ async fn pulls_json_handler(
     let mut pulls = match store.lock().await.pulls(uid) {
         Ok(pulls) => pulls,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+            return error(StatusCode::BAD_REQUEST, e);
         }
     };
     let guard = store.lock().await;
     let records = json_from_pulls(&guard, uid, &mut pulls);
     match narrowed(records, &query) {
         Ok(records) => Json(records).into_response(),
-        Err(reason) => (StatusCode::BAD_REQUEST, reason).into_response(),
+        Err(reason) => error(StatusCode::BAD_REQUEST, reason),
     }
 }
 
@@ -800,13 +877,13 @@ async fn pulls_json_handler(
 async fn pulls_download_handler(
     Path(uid): Path<u32>,
     Extension(state): Extension<Arc<WebSocketServerState>>,
-) -> impl axum::response::IntoResponse {
+) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
     let store = service.store.clone();
     let mut pulls = match store.lock().await.pulls(uid) {
         Ok(pulls) => pulls,
         Err(e) => {
-            return Response::builder().status(StatusCode::BAD_REQUEST).body(e.to_string()).unwrap();
+            return error(StatusCode::BAD_REQUEST, e);
         }
     };
     let mut str = Cursor::new(vec![]);
@@ -818,6 +895,7 @@ async fn pulls_download_handler(
         .header("Content-Type", "text/csv")
         .body(String::from_utf8(str.into_inner()).unwrap())
         .unwrap()
+        .into_response()
 }
 
 /// Whether the archiver is keeping the account up to date: the authkey it syncs with, when it last
@@ -829,7 +907,7 @@ async fn status_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<We
     let store = service.store.lock().await;
     match status_json(&store, uid, Timestamp::now()) {
         Ok(status) => Json(status).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
@@ -853,7 +931,7 @@ async fn banners_handler(Extension(state): Extension<Arc<WebSocketServerState>>)
     let store = service.store.lock().await;
     match banners_json(&store) {
         Ok(banners) => Json(banners).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
@@ -864,8 +942,8 @@ async fn banner_handler(Path(id): Path<u32>, Extension(state): Extension<Arc<Web
     let store = service.store.lock().await;
     match banner_json(&store, id) {
         Ok(Some(banner)) => Json(banner).into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "the database doesn't know that banner"),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
@@ -879,22 +957,22 @@ const NO_ART_ITEM: &str = "that banner features no 5 star the game's data rates,
 #[cfg(feature = "art")]
 async fn banner_art_handler(Path(id): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     let Some(art) = ArtCache::cache() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in").into_response();
+        return error(StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in");
     };
     let art_item = match banner_art_item(&state, id).await {
         Ok(Some(art_item)) => art_item,
-        Ok(None) => return (StatusCode::NOT_FOUND, NO_ART_ITEM).into_response(),
-        Err((status, reason)) => return (status, reason).into_response(),
+        Ok(None) => return error(StatusCode::NOT_FOUND, NO_ART_ITEM),
+        Err((status, reason)) => return error(status, reason),
     };
     let (manifest, banner) = match banner_art(art, art_item).await {
         Ok(art) => art,
-        Err((status, reason)) => return (status, reason).into_response(),
+        Err((status, reason)) => return error(status, reason),
     };
     let mut layers = Vec::with_capacity(banner.layers.len());
     for layer in &banner.layers {
         let url = match art.url(&manifest, &layer.file) {
             Ok(url) => url,
-            Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response(),
+            Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err),
         };
         layers.push(LayerArtJson {
             url,
@@ -920,22 +998,22 @@ async fn banner_art_handler(Path(id): Path<u32>, Extension(state): Extension<Arc
 #[cfg(feature = "art")]
 async fn item_icon_handler(Path(item): Path<u32>) -> axum::response::Response {
     let Some(art) = ArtCache::cache() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in").into_response();
+        return error(StatusCode::SERVICE_UNAVAILABLE, "there's no cache folder to keep the art in");
     };
     let manifest = match art.manifest().await {
         Ok(manifest) => manifest,
-        Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+        Err(err) => return error(StatusCode::BAD_GATEWAY, err),
     };
     let Some(file) = manifest.item_icon(item) else {
-        return (StatusCode::NOT_FOUND, "the art has no icon for that item").into_response();
+        return error(StatusCode::NOT_FOUND, "the art has no icon for that item");
     };
     let url = match art.url(&manifest, file) {
         Ok(url) => url,
-        Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response(),
+        Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err),
     };
     let location = match HeaderValue::from_str(&url) {
         Ok(location) => location,
-        Err(err) => return (StatusCode::BAD_GATEWAY, format!("the icon's address at the art's source isn't usable: {err}")).into_response(),
+        Err(err) => return error(StatusCode::BAD_GATEWAY, format!("the icon's address at the art's source isn't usable: {err}")),
     };
     Response::builder()
         .status(StatusCode::FOUND)
@@ -1337,6 +1415,7 @@ mod tests {
             captures: broadcast::channel(16).0,
             selected_account_rx: watch::channel(None).1,
             client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
             warp_service: Some(service.clone()),
         });
         let (port, stop) = serve(0, &state, &[]).await.unwrap();
@@ -1415,6 +1494,7 @@ mod tests {
             captures: broadcast::channel(16).0,
             selected_account_rx: watch::channel(None).1,
             client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
             warp_service: Some(service.clone()),
         });
         let (port, stop) = serve(0, &state, &[]).await.unwrap();
@@ -1481,6 +1561,7 @@ mod tests {
             captures: broadcast::channel(16).0,
             selected_account_rx: watch::channel(None).1,
             client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
             warp_service: Some(service.clone()),
         });
         let (port, stop) = serve(0, &state, &[]).await.unwrap();
@@ -1546,6 +1627,7 @@ mod tests {
             captures: broadcast::channel(16).0,
             selected_account_rx: watch::channel(None).1,
             client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
             warp_service: Some(service.clone()),
         });
         let (port, stop) = serve(0, &state, &[]).await.unwrap();
@@ -1627,6 +1709,7 @@ mod tests {
             captures: broadcast::channel(16).0,
             selected_account_rx: watch::channel(None).1,
             client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
             warp_service: Some(service.clone()),
         });
         let (port, stop) = serve(0, &state, &[]).await.unwrap();
@@ -1681,6 +1764,7 @@ mod tests {
             captures: broadcast::channel(16).0,
             selected_account_rx: watch::channel(None).1,
             client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
             #[cfg(feature = "warps")]
             warp_service: None,
         });
@@ -1700,6 +1784,75 @@ mod tests {
         let (headers, body) = fetch(port, "/metrics", "").await;
         assert!(!headers.contains("content-encoding"), "{headers}");
         assert!(String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
+
+        stop.abort();
+    }
+
+    #[tokio::test]
+    async fn the_root_answers_a_liveness_of_which_build_this_is() {
+        use crate::accounts::MultiAccountManager;
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            #[cfg(feature = "warps")]
+            warp_service: None,
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, "/", "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["status"], serde_json::json!("ok"));
+        assert_eq!(body["version"], serde_json::json!(env!("CARGO_PKG_VERSION")));
+        assert!(body["uptime_seconds"].as_u64().is_some(), "{body}");
+        assert_eq!(body["features"]["warps"], serde_json::json!(cfg!(feature = "warps")));
+        assert_eq!(body["features"]["art"], serde_json::json!(cfg!(feature = "art")));
+        assert_eq!(body["features"]["metrics"], serde_json::json!(cfg!(feature = "metrics")));
+        assert_eq!(body["features"]["stream"], serde_json::json!(true));
+
+        stop.abort();
+    }
+
+    #[tokio::test]
+    async fn every_error_answers_with_a_json_body_saying_why() {
+        use crate::accounts::MultiAccountManager;
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            #[cfg(feature = "warps")]
+            warp_service: None,
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        // An address no route answers with is a JSON 404, like every other error
+        let (headers, body) = fetch(port, "/nothing-here", "").await;
+        assert!(headers.starts_with("http/1.1 404"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["error"].as_str().is_some_and(|error| error.contains("no route")), "{body}");
+
+        // A path parameter that isn't a number is refused by axum's extractor before the handler
+        // runs, and its rejection is wrapped into the same JSON error
+        let (headers, body) = fetch(port, "/accounts/not-a-number", "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["error"].as_str().is_some(), "{body}");
+
+        // The wrap happens before the compression layer, so a client that accepts gzip gets the
+        // JSON error compressed — the body is gzip, not the wrapped text
+        let (headers, body) = fetch(port, "/nothing-here", "gzip").await;
+        assert!(headers.contains("content-encoding: gzip"), "{headers}");
+        assert!(
+            body.windows(2).any(|window| window == [0x1f, 0x8b]),
+            "the error body isn't compressed: {body:?}"
+        );
 
         stop.abort();
     }
