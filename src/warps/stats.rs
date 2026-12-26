@@ -271,7 +271,14 @@ pub fn recorded_pulls(
     rarity: impl Fn(u32) -> Option<u8>,
 ) -> Vec<RecordedPull> {
     let none = Corrections::new();
-    let mut records = vec![RecordedPull { outcome: Outcome::None, pity: 0, corrected: false }; pulls.len()];
+    let mut records = vec![
+        RecordedPull {
+            outcome: Outcome::None,
+            pity: 0,
+            corrected: false
+        };
+        pulls.len()
+    ];
     for pool in Pool::ALL {
         let corrections = corrections.get(&pool).unwrap_or(&none);
         let mut ordered: Vec<usize> = (0..pulls.len()).filter(|&i| pulls[i].pool == pool).collect();

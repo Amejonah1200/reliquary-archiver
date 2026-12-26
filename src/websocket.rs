@@ -30,14 +30,13 @@ use tracing::{debug, error, info, warn};
 use crate::accounts::{Captured, SharedManager};
 #[cfg(feature = "art")]
 use crate::warps::art::{ArtCache, BannerArt, Layer, Manifest, Surface, Weight};
-use crate::warps::item;
 use crate::warps::service::Command::{self, ImportCsv, ImportSrs};
 use crate::warps::service::{
     GachaStandingJson, PullJson, WarpEvent, WarpService, account_json, accounts_json, banner_json, banners_json, export_csv_from_pulls,
     gacha_json, gacha_stats_json, json_from_pulls, status_json,
 };
 use crate::warps::stats::{Correction, Outcome, Place};
-use crate::warps::Pool;
+use crate::warps::{Pool, item};
 
 /// Why the server could not start
 #[derive(Debug, Clone)]
@@ -500,7 +499,10 @@ async fn holdings(state: &WebSocketServerState, uid: u32) -> Result<Option<Holdi
         return Ok(None);
     };
     let saved: SavedHoldings = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-    let updated = store.export_state(uid).map_err(|e| e.to_string())?.and_then(|state| state.last_export);
+    let updated = store
+        .export_state(uid)
+        .map_err(|e| e.to_string())?
+        .and_then(|state| state.last_export);
     Ok(Some(Holdings {
         funds: saved.gacha,
         materials: saved.materials,
@@ -511,7 +513,11 @@ async fn holdings(state: &WebSocketServerState, uid: u32) -> Result<Option<Holdi
 /// How many of a stack the bag holds, or none when the bag doesn't hold it
 #[cfg(feature = "warps")]
 fn bag_count(materials: &[Material], id: u32) -> u32 {
-    materials.iter().find(|material| material.id == id).map(|material| material.count).unwrap_or(0)
+    materials
+        .iter()
+        .find(|material| material.id == id)
+        .map(|material| material.count)
+        .unwrap_or(0)
 }
 
 /// What the account holds: the whole material bag, credit among it as one stack. The live
@@ -664,7 +670,10 @@ async fn corrections_handler(
         return error(StatusCode::BAD_REQUEST, format!("{} isn't a warp type", request.gacha_type));
     };
     if request.anchor < 0 {
-        return error(StatusCode::BAD_REQUEST, "a correction is pinned to a pull's row, or 0 for before the pool's first pull");
+        return error(
+            StatusCode::BAD_REQUEST,
+            "a correction is pinned to a pull's row, or 0 for before the pool's first pull",
+        );
     }
     let correction = Correction {
         pity5: request.pity5,
@@ -874,10 +883,7 @@ async fn pulls_json_handler(
 }
 
 #[cfg(feature = "warps")]
-async fn pulls_download_handler(
-    Path(uid): Path<u32>,
-    Extension(state): Extension<Arc<WebSocketServerState>>,
-) -> axum::response::Response {
+async fn pulls_download_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
     let store = service.store.clone();
     let mut pulls = match store.lock().await.pulls(uid) {
@@ -1013,7 +1019,12 @@ async fn item_icon_handler(Path(item): Path<u32>) -> axum::response::Response {
     };
     let location = match HeaderValue::from_str(&url) {
         Ok(location) => location,
-        Err(err) => return error(StatusCode::BAD_GATEWAY, format!("the icon's address at the art's source isn't usable: {err}")),
+        Err(err) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                format!("the icon's address at the art's source isn't usable: {err}"),
+            );
+        }
     };
     Response::builder()
         .status(StatusCode::FOUND)
@@ -1374,7 +1385,11 @@ mod tests {
         const UID: u32 = 801234567;
         let dir = std::env::temp_dir().join(format!("reliquary-archiver-inventory-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
         let export = Export {
             source: "reliquary_archiver",
             build: "test",
@@ -1407,7 +1422,12 @@ mod tests {
             characters: vec![],
             recon_relics: vec![],
         };
-        service.store.lock().await.save_export(UID, &export, crate::warps::from_second(1_700_000_000)).unwrap();
+        service
+            .store
+            .lock()
+            .await
+            .save_export(UID, &export, crate::warps::from_second(1_700_000_000))
+            .unwrap();
 
         // No capture is connected, so the saved export is what there is to serve
         let state = Arc::new(WebSocketServerState {
@@ -1424,10 +1444,13 @@ mod tests {
         assert!(headers.starts_with("http/1.1 200"), "{headers}");
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["uid"], serde_json::json!(UID));
-        assert_eq!(body["materials"], serde_json::json!([
-            { "id": 102, "count": 12 },
-            { "id": 1, "count": 5000 }
-        ]));
+        assert_eq!(
+            body["materials"],
+            serde_json::json!([
+                { "id": 102, "count": 12 },
+                { "id": 1, "count": 5000 }
+            ])
+        );
         assert_eq!(body["updated"], serde_json::json!("2023-11-14T22:13:20Z"));
 
         // An account no export was saved of serves nothing
@@ -1448,7 +1471,11 @@ mod tests {
         const UID: u32 = 801234567;
         let dir = std::env::temp_dir().join(format!("reliquary-archiver-gacha-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
         let export = Export {
             source: "reliquary_archiver",
             build: "test",
@@ -1532,7 +1559,11 @@ mod tests {
         const UID: u32 = 801234567;
         let dir = std::env::temp_dir().join(format!("reliquary-archiver-gacha-stats-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
         service
             .store
             .lock()
@@ -1600,7 +1631,11 @@ mod tests {
         const UID: u32 = 801234567;
         let dir = std::env::temp_dir().join(format!("reliquary-archiver-status-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
         let pulled = crate::warps::from_second(Timestamp::now().as_second() - 60);
         {
             let mut store = service.store.lock().await;
@@ -1609,16 +1644,16 @@ mod tests {
                 .unwrap();
             store.set_synced(UID, pulled, None).unwrap();
             store
-                .record_live(
-                    UID,
-                    &reliquary_archiver::export::fribbels::Pull {
-                        gacha_id: 2142,
-                        request_no: Some(1576),
-                        captured_at: pulled,
-                        banner: None,
-                        items: vec![reliquary_archiver::export::fribbels::PulledItem { item_id: 20011, rarity: Some(3) }],
-                    },
-                )
+                .record_live(UID, &reliquary_archiver::export::fribbels::Pull {
+                    gacha_id: 2142,
+                    request_no: Some(1576),
+                    captured_at: pulled,
+                    banner: None,
+                    items: vec![reliquary_archiver::export::fribbels::PulledItem {
+                        item_id: 20011,
+                        rarity: Some(3),
+                    }],
+                })
                 .unwrap();
         }
 
@@ -1637,7 +1672,10 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["uid"], serde_json::json!(UID));
         assert_eq!(body["key"]["origin"], serde_json::json!("capture"));
-        assert_eq!(serde_json::from_value::<Timestamp>(body["key"]["obtained_at"].clone()).unwrap(), pulled);
+        assert_eq!(
+            serde_json::from_value::<Timestamp>(body["key"]["obtained_at"].clone()).unwrap(),
+            pulled
+        );
         assert_eq!(serde_json::from_value::<Timestamp>(body["last_sync"].clone()).unwrap(), pulled);
         assert_eq!(body["last_error"], serde_json::Value::Null);
         // The live pull is looked for once its hour is published, which is after it was made
@@ -1679,7 +1717,11 @@ mod tests {
         const UID: u32 = 801234567;
         let dir = std::env::temp_dir().join(format!("reliquary-archiver-corrections-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let service = Arc::new(WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts"));
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
         let row = {
             let mut store = service.store.lock().await;
             store

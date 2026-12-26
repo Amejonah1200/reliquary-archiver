@@ -31,7 +31,9 @@ use super::api::{self, ApiError, Client, HistoryKey};
 pub use super::notice::Notice;
 use super::reconcile::{LiveKey, group_live, group_requests};
 use super::srs::{self, Profile};
-use super::stats::{Correction, Corrections, Outcome, Place, PoolStats, RecentPull, RecordedPull, pool_stats, recorded_outcomes, recorded_pulls};
+use super::stats::{
+    Correction, Corrections, Outcome, Place, PoolStats, RecentPull, RecordedPull, pool_stats, recorded_outcomes, recorded_pulls,
+};
 use super::store::{AccountState, HeldAccount, KeyOrigin, Store, StoredBanner, StoredKey};
 use super::{Pool, Pull, Sources, csv, hour_of, shift};
 use crate::accounts::Captured;
@@ -1170,7 +1172,11 @@ pub fn json_from_pulls(store: &Store, uid: u32, pulls: &mut [Pull]) -> Vec<PullJ
         Default::default()
     });
     let records = recorded_pulls(pulls, &rate_ups, &corrections, complete, |item| db.warp_item_rarity(item));
-    pulls.iter().zip(&records).map(|(pull, record)| PullJson::from(pull, record)).collect()
+    pulls
+        .iter()
+        .zip(&records)
+        .map(|(pull, record)| PullJson::from(pull, record))
+        .collect()
 }
 
 /// A banner as `/info/banners` serves it: which warp it is, when it ran — `None` for one that
@@ -2181,14 +2187,11 @@ mod tests {
             .unwrap();
         // A login makes the account's identity known to the list
         store
-            .set_account_info(
-                UID,
-                &fribbels::AccountInfo {
-                    nickname: "Amejonah".into(),
-                    level: 65,
-                    world_level: 6,
-                },
-            )
+            .set_account_info(UID, &fribbels::AccountInfo {
+                nickname: "Amejonah".into(),
+                level: 65,
+                world_level: 6,
+            })
             .unwrap();
 
         let accounts = accounts_json(&store).unwrap();
@@ -2318,7 +2321,16 @@ mod tests {
         let json = serde_json::to_value(banner).unwrap();
         let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["art_item", "begin", "end", "gacha_id", "gacha_type", "off", "rate_up", "title"]);
+        assert_eq!(keys, [
+            "art_item",
+            "begin",
+            "end",
+            "gacha_id",
+            "gacha_type",
+            "off",
+            "rate_up",
+            "title"
+        ]);
         assert_eq!(json["rate_up"], serde_json::json!([1511, 1213]));
         assert_eq!(json["off"], serde_json::json!([1501]));
 
@@ -2489,28 +2501,16 @@ mod tests {
         kept.merge_history(UID, &[pull(UID)], Sources::API).unwrap();
         kept.set_request_counter(UID, 0).unwrap();
         let row = kept.pulls(UID).unwrap()[0].row.unwrap();
-        kept.set_correction(
-            UID,
-            Pool::Character,
-            POOL_START,
-            Place::After,
-            &Correction {
-                pity5: Some(40),
-                pity4: Some(7),
-                ..Default::default()
-            },
-        )
+        kept.set_correction(UID, Pool::Character, POOL_START, Place::After, &Correction {
+            pity5: Some(40),
+            pity4: Some(7),
+            ..Default::default()
+        })
         .unwrap();
-        kept.set_correction(
-            UID,
-            Pool::Character,
-            row,
-            Place::At,
-            &Correction {
-                outcome: Some(Outcome::Won),
-                ..Default::default()
-            },
-        )
+        kept.set_correction(UID, Pool::Character, row, Place::At, &Correction {
+            outcome: Some(Outcome::Won),
+            ..Default::default()
+        })
         .unwrap();
 
         let stats = gacha_stats_json(&kept, UID).unwrap();
@@ -2536,7 +2536,16 @@ mod tests {
         // before: the oldest pity may be short. Its pull's id ends in its uid's last digits, as
         // ids do
         let mut partial = Store::open_in_memory().unwrap();
-        partial.merge_history(UID + 1, &[Pull { id: Some(1_700_000_000_000_000_068), ..pull(UID + 1) }], Sources::API).unwrap();
+        partial
+            .merge_history(
+                UID + 1,
+                &[Pull {
+                    id: Some(1_700_000_000_000_000_068),
+                    ..pull(UID + 1)
+                }],
+                Sources::API,
+            )
+            .unwrap();
         let stats = gacha_stats_json(&partial, UID + 1).unwrap();
         let character = &stats.pools[0];
         assert!(character.starts_unknown);
@@ -2550,28 +2559,39 @@ mod tests {
         const UID: u32 = 801234567;
         let mut store = Store::open_in_memory().unwrap();
         store
-            .set_authkey(UID, &HistoryKey::for_region(false, "authkey".into()), KeyOrigin::Capture, at(9 * 3600))
+            .set_authkey(
+                UID,
+                &HistoryKey::for_region(false, "authkey".into()),
+                KeyOrigin::Capture,
+                at(9 * 3600),
+            )
             .unwrap();
         // The sync at 09:00 went well, the one after it failed
         store.set_synced(UID, at(9 * 3600), None).unwrap();
         store.set_synced(UID, at(9 * 3600 + 1800), Some("the history said no")).unwrap();
         store
-            .record_live(
-                UID,
-                &fribbels::Pull {
-                    gacha_id: 2142,
-                    request_no: Some(1576),
-                    captured_at: at(8 * 3600 + 5 * 60),
-                    banner: None,
-                    items: vec![fribbels::PulledItem { item_id: 20011, rarity: Some(3) }],
-                },
-            )
+            .record_live(UID, &fribbels::Pull {
+                gacha_id: 2142,
+                request_no: Some(1576),
+                captured_at: at(8 * 3600 + 5 * 60),
+                banner: None,
+                items: vec![fribbels::PulledItem {
+                    item_id: 20011,
+                    rarity: Some(3),
+                }],
+            })
             .unwrap();
 
         let now = at(10 * 3600);
         let status = status_json(&store, UID, now).unwrap();
         assert_eq!(status.uid, UID);
-        assert_eq!(status.key, Some(KeyState { origin: KeyOrigin::Capture, obtained_at: at(9 * 3600) }));
+        assert_eq!(
+            status.key,
+            Some(KeyState {
+                origin: KeyOrigin::Capture,
+                obtained_at: at(9 * 3600)
+            })
+        );
         assert_eq!(status.last_sync, Some(at(9 * 3600)));
         assert_eq!(status.last_error.as_deref(), Some("the history said no"));
         // The 08:05 pull is in the 08:00 hour, published by 09:45; now is past that, so the
@@ -2592,7 +2612,9 @@ mod tests {
         const UID: u32 = 801234567;
         let dir = std::env::temp_dir().join(format!("reliquary-archiver-correct-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let service = WarpService::start(Some(dir.join("warps.sqlite3")), |_| {}).await.expect("the service starts");
+        let service = WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+            .await
+            .expect("the service starts");
         let row = {
             let mut store = service.store.lock().await;
             store
@@ -2620,7 +2642,10 @@ mod tests {
 
         // The correction is kept, and the /ws clients hear the whole history it moves
         service
-            .correct(UID, Pool::Character, row, Place::After, &Correction { pity5: Some(50), ..Default::default() })
+            .correct(UID, Pool::Character, row, Place::After, &Correction {
+                pity5: Some(50),
+                ..Default::default()
+            })
             .await
             .unwrap();
         let WarpEvent::PullsConfirmed { uid, pulls } = events.recv().await.expect("the correction is told of");
@@ -2629,7 +2654,10 @@ mod tests {
         assert!(pulls[0].corrected);
 
         // An empty correction removes it, and says so
-        service.correct(UID, Pool::Character, row, Place::After, &Correction::default()).await.unwrap();
+        service
+            .correct(UID, Pool::Character, row, Place::After, &Correction::default())
+            .await
+            .unwrap();
         let WarpEvent::PullsConfirmed { pulls, .. } = events.recv().await.expect("the removal is told of");
         assert!(!pulls[0].corrected);
 

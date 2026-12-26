@@ -399,10 +399,21 @@ fn the_bag_says_when_it_last_arrived() {
         .0
         .iter()
         .map(|cfg| cfg.ID)
-        .find(|tid| export_proto_material(db, &ProtoMaterial { tid: *tid, num: 1, ..Default::default() }).is_some())
+        .find(|tid| {
+            export_proto_material(db, &ProtoMaterial {
+                tid: *tid,
+                num: 1,
+                ..Default::default()
+            })
+            .is_some()
+        })
         .expect("the game data has an item that reads as a material");
     exporter.handle_inventory(GetBagScRsp {
-        material_list: vec![ProtoMaterial { tid, num: 12, ..Default::default() }],
+        material_list: vec![ProtoMaterial {
+            tid,
+            num: 12,
+            ..Default::default()
+        }],
         ..Default::default()
     });
     assert!(exporter.materials_updated().is_some());
