@@ -10,7 +10,6 @@ use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{BoxError, Extension, Json, Router};
-use futures::io::Cursor;
 use futures::sink::SinkExt;
 use futures::stream::{SplitSink, StreamExt};
 use futures::{AsyncReadExt, TryStreamExt};
@@ -31,13 +30,15 @@ use crate::accounts::{Captured, SharedManager};
 use crate::warps::Pool;
 #[cfg(feature = "art")]
 use crate::warps::art::{ArtCache, BannerArt, Layer, Manifest, Surface, Weight};
+#[cfg(feature = "warps")]
+use crate::warps::csv;
 // The item ids the tests seed the bags with
 #[cfg(test)]
 use crate::warps::item;
 use crate::warps::service::Command::{self, ImportCsv, ImportSrs};
 use crate::warps::service::{
-    AccountJson, FundsJson, GachaStandingJson, PullJson, WarpEvent, WarpService, banner_json, banners_json, export_csv_from_pulls,
-    gacha_json, json_from_pulls, status_json,
+    AccountJson, FundsJson, GachaStandingJson, PullJson, WarpEvent, WarpService, banner_json, banners_json, gacha_json, json_from_pulls,
+    status_json,
 };
 use crate::warps::stats::{Correction, Outcome, Place};
 use crate::warps::store::HeldAccount;
@@ -268,8 +269,7 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}/inventory", get(inventory_handler))
         .route("/accounts/{uid}/gacha", get(gacha_handler))
         .route("/accounts/{uid}/gacha/corrections", put(corrections_handler))
-        .route("/accounts/{uid}/gacha/pulls", get(pulls_json_handler).post(pulls_upload_handler))
-        .route("/accounts/{uid}/gacha/pulls/csv", get(pulls_download_handler))
+        .route("/accounts/{uid}/gacha/pulls", get(pulls_handler).post(pulls_upload_handler))
         .route("/accounts/{uid}/status", get(status_handler))
         .route("/accounts/{uid}/status/sync", post(status_sync_handler))
         .route("/info/banners", get(banners_handler))
@@ -791,6 +791,11 @@ async fn corrections_handler(
     }
 }
 
+/// Imports a warp history, as a multipart upload: a file named `*.csv` is a warp history CSV, a
+/// file named `starrailstation-backup_YYYY-MM-DD.dat` a Star Rail Station backup. The upload is
+/// tried and aborted as one: every file part is read and classified before anything is queued, so
+/// a body without one or with a file neither import reads imports nothing, and `201` answers only
+/// when every file was accepted
 #[cfg(feature = "warps")]
 async fn pulls_upload_handler(
     Path(uid): Path<u32>,
@@ -799,7 +804,14 @@ async fn pulls_upload_handler(
 ) -> axum::response::Response {
     let Some(service) = &state.warp_service else { todo!() };
 
-    let mut uploading = false;
+    #[allow(clippy::upper_case_acronyms)]
+    enum FileType {
+        CSV,
+        SRS,
+    }
+    use FileType::*;
+
+    let mut uploads = vec![];
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
@@ -809,12 +821,6 @@ async fn pulls_upload_handler(
             Ok(None) => break,
         };
         let Some(name) = field.file_name() else { continue };
-        #[allow(clippy::upper_case_acronyms)]
-        enum FileType {
-            CSV,
-            SRS,
-        }
-        use FileType::*;
         let t = if name.ends_with(".csv") {
             CSV
         } else if name.starts_with("starrailstation-backup_") && name.ends_with(".dat") {
@@ -828,7 +834,13 @@ async fn pulls_upload_handler(
             .into_async_read();
         let mut v = vec![];
         read.read_to_end(&mut v).await.unwrap();
-
+        uploads.push((t, v));
+    }
+    if uploads.is_empty() {
+        return error(StatusCode::BAD_REQUEST, ".csv file or starrailstation-backup_YYYY-MM-DD.dat file");
+    }
+    // Every file is one the imports read, so the whole upload is queued as one
+    for (t, v) in uploads {
         match t {
             CSV => service.send(ImportCsv { uid, path: v }),
             SRS => service.send(ImportSrs {
@@ -837,13 +849,8 @@ async fn pulls_upload_handler(
                 profile: None,
             }),
         };
-        uploading = true;
     }
-    if uploading {
-        (StatusCode::CREATED, "Uploading...".to_string()).into_response()
-    } else {
-        error(StatusCode::BAD_REQUEST, ".csv file or starrailstation-backup_YYYY-MM-DD.dat file")
-    }
+    (StatusCode::CREATED, "Uploading...".to_string()).into_response()
 }
 
 /// What a `GET /accounts/{uid}/gacha/pulls` request may ask to narrow the history by
@@ -856,12 +863,16 @@ struct PullQuery {
     gacha_id: Option<u32>,
     /// Only the pulls from this time on, as RFC 3339 or Unix seconds
     since: Option<String>,
-    /// At most this many, the newest
+    /// At most this many, the first in the order `direction` asks for
     limit: Option<usize>,
     /// Only the pulls still waiting for their id (`unconfirmed`), only those the history has
     /// (`confirmed`), only those a correction is pinned to (`corrected`), comma separated in any
     /// order; all by default
     only: Option<String>,
+    /// The order the pulls come in: `asc`, oldest first — the default — or `desc`
+    direction: Option<String>,
+    /// `json`, the default — or `csv`, the record as CSV
+    format: Option<String>,
 }
 
 /// Which of the provisional and confirmed pulls a history query keeps
@@ -908,14 +919,35 @@ fn only_filter(only: Option<&str>) -> Result<Only, String> {
     })
 }
 
-/// The records the query keeps: of its pool, banner and time, the newest `limit` of those, and of
-/// those only the unconfirmed, confirmed or corrected as `only` asks. `Err` for a `since` that
-/// isn't a time or an `only` that isn't one of those. The outcomes and the pity are worked out
-/// over the whole history before this, so what a pull turned out to be doesn't change with what's
-/// asked for
+/// The order the pulls come in, as `direction` asks for it: `asc`, oldest first — the order the
+/// pulls were made in — or `desc`, newest first
+#[cfg(feature = "warps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Asc,
+    Desc,
+}
+
+/// What `direction` asked for: `asc` or `desc`, or nothing and the empty string for the default,
+/// `asc`. Anything else is the error's text
+#[cfg(feature = "warps")]
+fn direction_filter(direction: Option<&str>) -> Result<Direction, String> {
+    match direction.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("asc") => Ok(Direction::Asc),
+        Some("desc") => Ok(Direction::Desc),
+        Some(other) => Err(format!("'{other}' isn't asc or desc")),
+    }
+}
+
+/// The records the query keeps: of its pool, banner and time, and of those only the unconfirmed,
+/// confirmed or corrected as `only` asks — in the order `direction` asks for, the first `limit` of
+/// those. `Err` for a `since` that isn't a time, an `only` that isn't one of those, or a
+/// `direction` that isn't `asc` or `desc`. The outcomes and the pity are worked out over the whole
+/// history before this, so what a pull turned out to be doesn't change with what's asked for
 #[cfg(feature = "warps")]
 fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Result<Vec<PullJson>, String> {
     let only = only_filter(query.only.as_deref())?;
+    let direction = direction_filter(query.direction.as_deref())?;
     let since = match query.since.as_deref() {
         Some(text) => {
             let time = text
@@ -942,22 +974,50 @@ fn narrowed(records: Vec<PullJson>, query: &PullQuery) -> Result<Vec<PullJson>, 
                 && (!only.corrected || record.corrected)
         })
         .collect();
+    // The order is asked for, not narrowed: `desc` answers newest first, and `limit` keeps the
+    // first N in the order asked for — the oldest N for `asc`, the newest N for `desc`
+    if direction == Direction::Desc {
+        kept.reverse();
+    }
     if let Some(limit) = query.limit {
-        let drop = kept.len().saturating_sub(limit);
-        kept.drain(..drop);
+        kept.drain(limit..);
     }
     Ok(kept)
 }
 
-/// The account's pulls as JSON: pure ids plus the facts only the server can compute — the
-/// outcome, the pity, the row and whether a correction is pinned to the pull. The query narrows
-/// them by pool, banner, time, size, which are confirmed and which are corrected
+/// What `format` asked for: the record as JSON or as CSV
 #[cfg(feature = "warps")]
-async fn pulls_json_handler(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PullFormat {
+    Json,
+    Csv,
+}
+
+/// What `format` asked for: `json` or `csv`, or nothing and the empty string for the default,
+/// `json`. Anything else is the error's text
+#[cfg(feature = "warps")]
+fn format_filter(format: Option<&str>) -> Result<PullFormat, String> {
+    match format.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("json") => Ok(PullFormat::Json),
+        Some("csv") => Ok(PullFormat::Csv),
+        Some(other) => Err(format!("'{other}' isn't json or csv")),
+    }
+}
+
+/// The account's pulls: pure ids plus the facts only the server can compute — the outcome, the
+/// pity, the row and whether a correction is pinned to the pull. The query narrows them by pool,
+/// banner, time, size, which are confirmed and which are corrected, `direction` asks for the
+/// order, and `format` answers them as JSON or as CSV
+#[cfg(feature = "warps")]
+async fn pulls_handler(
     Path(uid): Path<u32>,
     Extension(state): Extension<Arc<WebSocketServerState>>,
     Query(query): Query<PullQuery>,
 ) -> axum::response::Response {
+    let format = match format_filter(query.format.as_deref()) {
+        Ok(format) => format,
+        Err(reason) => return error(StatusCode::BAD_REQUEST, reason),
+    };
     let Some(service) = &state.warp_service else { todo!() };
     let store = service.store.clone();
     let mut pulls = match store.lock().await.pulls(uid) {
@@ -968,32 +1028,21 @@ async fn pulls_json_handler(
     };
     let guard = store.lock().await;
     let records = json_from_pulls(&guard, uid, &mut pulls);
-    match narrowed(records, &query) {
-        Ok(records) => Json(records).into_response(),
-        Err(reason) => error(StatusCode::BAD_REQUEST, reason),
-    }
-}
-
-#[cfg(feature = "warps")]
-async fn pulls_download_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
-    let Some(service) = &state.warp_service else { todo!() };
-    let store = service.store.clone();
-    let mut pulls = match store.lock().await.pulls(uid) {
-        Ok(pulls) => pulls,
-        Err(e) => {
-            return error(StatusCode::BAD_REQUEST, e);
-        }
+    let records = match narrowed(records, &query) {
+        Ok(records) => records,
+        Err(reason) => return error(StatusCode::BAD_REQUEST, reason),
     };
-    let mut str = Cursor::new(vec![]);
-    export_csv_from_pulls(store, &mut str, uid, &mut pulls)
-        .await
-        .expect("TODO: panic message");
-    tracking::pulls_downloaded(uid, pulls.len());
-    Response::builder()
-        .header("Content-Type", "text/csv")
-        .body(String::from_utf8(str.into_inner()).unwrap())
-        .unwrap()
-        .into_response()
+    match format {
+        PullFormat::Json => Json(records).into_response(),
+        PullFormat::Csv => {
+            tracking::pulls_downloaded(uid, records.len());
+            Response::builder()
+                .header("Content-Type", "text/csv")
+                .body(csv::write_wire(&records))
+                .unwrap()
+                .into_response()
+        }
+    }
 }
 
 /// Whether the archiver is keeping the account up to date: the authkey it syncs with, when it last
@@ -1328,6 +1377,8 @@ mod tests {
             since: since.map(str::to_string),
             limit,
             only: None,
+            direction: None,
+            format: None,
         };
         let times = |records: Vec<PullJson>| records.into_iter().map(|record| record.time).collect::<Vec<_>>();
 
@@ -1352,11 +1403,37 @@ mod tests {
                 .len(),
             4
         );
-        // The newest few
+        // The oldest few — the default direction keeps the first N in the order it asks for
         let kept = narrowed(records.clone(), &query(None, None, None, Some(2))).unwrap();
-        assert_eq!(times(kept), ["2023-11-14T22:15:20Z", "2023-11-14T22:16:20Z"]);
+        assert_eq!(times(kept), ["2023-11-14T22:13:20Z", "2023-11-14T22:14:20Z"]);
         // A time that isn't a time is refused
-        assert!(narrowed(records, &query(None, None, Some("yesterday".into()), None)).is_err());
+        assert!(narrowed(records.clone(), &query(None, None, Some("yesterday".into()), None)).is_err());
+
+        // The order is asked for: `desc` answers newest first, and the limit keeps the first N in
+        // that order — the newest N
+        let order = |direction: Option<&str>, limit: Option<usize>| PullQuery {
+            direction: direction.map(str::to_string),
+            limit,
+            ..query(None, None, None, None)
+        };
+        let kept = narrowed(records.clone(), &order(None, None)).unwrap();
+        assert_eq!(times(kept), [
+            "2023-11-14T22:13:20Z",
+            "2023-11-14T22:14:20Z",
+            "2023-11-14T22:15:20Z",
+            "2023-11-14T22:16:20Z"
+        ]);
+        let kept = narrowed(records.clone(), &order(Some("desc"), None)).unwrap();
+        assert_eq!(times(kept), [
+            "2023-11-14T22:16:20Z",
+            "2023-11-14T22:15:20Z",
+            "2023-11-14T22:14:20Z",
+            "2023-11-14T22:13:20Z"
+        ]);
+        let kept = narrowed(records.clone(), &order(Some("desc"), Some(2))).unwrap();
+        assert_eq!(times(kept), ["2023-11-14T22:16:20Z", "2023-11-14T22:15:20Z"]);
+        // A direction that isn't asc or desc is refused
+        assert!(narrowed(records, &order(Some("sideways"), None)).is_err());
     }
 
     #[test]
@@ -1383,6 +1460,8 @@ mod tests {
             since: None,
             limit: None,
             only: only.map(str::to_string),
+            direction: None,
+            format: None,
         };
         let times = |records: Vec<PullJson>| records.into_iter().map(|record| record.time).collect::<Vec<_>>();
 
@@ -2256,6 +2335,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_pulls_answer_as_json_or_csv_and_in_the_order_asked() {
+        use crate::accounts::MultiAccountManager;
+        use crate::warps::{Pool, Pull, Sources};
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-pulls-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
+        {
+            let mut store = service.store.lock().await;
+            let pull = |id: i64, item_id: u32, time: i64| Pull {
+                id: Some(id),
+                uid: UID,
+                pool: Pool::Character,
+                gacha_id: 2142,
+                item_id,
+                rarity: 3,
+                time: crate::warps::from_second(time),
+                request_no: None,
+                batch_index: 0,
+                sources: Sources::API,
+                row: None,
+            };
+            store
+                .merge_history(
+                    UID,
+                    &[
+                        pull(1_700_000_000_000_000_067, 20000, 1_700_000_000),
+                        pull(1_700_000_000_000_001_067, 20001, 1_700_000_060),
+                        pull(1_700_000_000_000_002_067, 20002, 1_700_000_120),
+                    ],
+                    Sources::API,
+                )
+                .unwrap();
+        }
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+        let pulls = format!("/accounts/{UID}/gacha/pulls");
+        let item_ids = |body: &serde_json::Value| {
+            body.as_array()
+                .unwrap()
+                .iter()
+                .map(|pull| pull["item_id"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        // The JSON, oldest first, by default
+        let (headers, body) = fetch(port, &pulls, "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(item_ids(&body), [20000, 20001, 20002]);
+        // The order is asked for: `desc` answers newest first, and the limit keeps the first N in
+        // that order — the oldest N for the default, the newest N for `desc`
+        let (headers, body) = fetch(port, &format!("{pulls}?direction=desc"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(item_ids(&body), [20002, 20001, 20000]);
+        let (headers, body) = fetch(port, &format!("{pulls}?direction=desc&limit=2"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(item_ids(&body), [20002, 20001]);
+        let (headers, body) = fetch(port, &format!("{pulls}?limit=2"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(item_ids(&body), [20000, 20001]);
+
+        // The record as CSV: the spec's nine columns, in the order asked for, with the deducible
+        // fields off and the nulls empty
+        let (headers, body) = fetch(port, &format!("{pulls}?format=csv"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        assert!(headers.contains("content-type: text/csv"), "{headers}");
+        let text = String::from_utf8(body).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), [
+            "id,uid,gacha_type,gacha_id,item_id,time,request_no,batch_index,result",
+            "1700000000000000067,801234567,11,2142,20000,2023-11-14T22:13:20Z,,0,",
+            "1700000000000001067,801234567,11,2142,20001,2023-11-14T22:14:20Z,,0,",
+            "1700000000000002067,801234567,11,2142,20002,2023-11-14T22:15:20Z,,0,",
+        ]);
+        let (headers, body) = fetch(port, &format!("{pulls}?direction=desc&format=csv&limit=2"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let text = String::from_utf8(body).unwrap();
+        assert!(
+            text.starts_with("id,uid,gacha_type,gacha_id,item_id,time,request_no,batch_index,result\n1700000000000002067,"),
+            "{text}"
+        );
+
+        // A format that isn't json or csv, and a direction that isn't asc or desc, are refused
+        let (headers, body) = fetch(port, &format!("{pulls}?format=pdf"), "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!("'pdf' isn't json or csv"));
+        let (headers, body) = fetch(port, &format!("{pulls}?direction=sideways"), "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!("'sideways' isn't asc or desc"));
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_upload_is_queued_whole_or_not_at_all() {
+        use crate::accounts::MultiAccountManager;
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-upload-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warp_service: Some(service.clone()),
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+        let pulls = format!("/accounts/{UID}/gacha/pulls");
+        let good = "id,uid,gacha_type,gacha_id,item_id,time\n1700000000000000067,801234567,11,2142,1006,2023-11-14T22:13:20Z\n";
+
+        // A good file and one neither import reads: the upload is tried and aborted as one, so
+        // nothing is imported
+        let (headers, _) = post_multipart(port, &pulls, &[("history.csv", good.as_bytes()), ("notes.txt", b"hello")]).await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        // Nothing was queued: give any command a chance to run, and the store stays empty
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(service.store.lock().await.pulls(UID).unwrap().is_empty());
+
+        // A body without one is refused as well
+        let (headers, _) = post_multipart(port, &pulls, &[]).await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+
+        // Every file is one the imports read, so the whole upload is queued: the imports run
+        // through the service's command queue, and the pulls arrive as it works through it
+        let (headers, body) = post_multipart(port, &pulls, &[("history.csv", good.as_bytes())]).await;
+        assert!(headers.starts_with("http/1.1 201"), "{headers}");
+        assert_eq!(body, b"Uploading...");
+        let mut kept = vec![];
+        for _ in 0..100 {
+            kept = service.store.lock().await.pulls(UID).unwrap();
+            if !kept.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, Some(1_700_000_000_000_000_067));
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_correction_is_kept_and_the_answer_is_the_updated_gacha() {
         use crate::accounts::MultiAccountManager;
         use crate::warps::{Pool, Pull, Sources};
@@ -2501,6 +2752,44 @@ mod tests {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let request = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let head = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the response has no headers");
+        let headers = String::from_utf8_lossy(&response[..head]).to_lowercase();
+        (headers, response[head + 4..].to_vec())
+    }
+
+    /// One POST of the server's `path` with a multipart body carrying the files, as
+    /// `POST /accounts/{uid}/gacha/pulls` takes its imports
+    async fn post_multipart(port: u16, path: &str, files: &[(&str, &[u8])]) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let boundary = "reliquaryArchiverTestBoundary";
+        let mut body = Vec::new();
+        for (name, file) in files {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/csv\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(file);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut request = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&body);
+        stream.write_all(&request).await.unwrap();
 
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.unwrap();

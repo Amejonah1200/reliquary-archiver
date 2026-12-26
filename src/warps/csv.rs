@@ -1,6 +1,11 @@
 //! The warp history as CSV, one pull a row, to keep a copy of it or move it to another tool, and to
 //! read one back.
 //!
+//! Two column sets are written: the file export's twelve — [`write`] — and the wire's nine —
+//! [`write_wire`], what `?format=csv` on the pull history answers with. The wire's leave off the
+//! pool, the item's name and the rarity, which clients deduce from `gacha_type` and `item_id` and
+//! the game data they bundle.
+//!
 //! The first row names the columns, and reading goes by those names, so the columns can come in any
 //! order and extra ones are ignored. Reading needs `id`, `gacha_type`, `gacha_id`, `item_id` and
 //! `time`; `rarity` is looked up when it's missing. Times are written in UTC, as RFC 3339, and read
@@ -13,6 +18,7 @@
 //! `guaranteed`, or empty when that isn't known from a record of the banner. Reading it tells what
 //! banners featured, as a Star Rail Station backup does.
 
+use super::service::PullJson;
 use super::stats::{Outcome, RateUps};
 use super::{Pool, Pull, Sources};
 
@@ -58,6 +64,45 @@ pub fn write(pulls: &[Pull], outcomes: &[Outcome], name: impl Fn(u32) -> Option<
                 _ => "",
             }
             .to_string(),
+        ];
+        let row: Vec<String> = fields.iter().map(|field| quoted(field)).collect();
+        out.push_str(&row.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// The columns the wire's CSV writes, in order
+const WIRE_COLUMNS: [&str; 9] = [
+    "id",
+    "uid",
+    "gacha_type",
+    "gacha_id",
+    "item_id",
+    "time",
+    "request_no",
+    "batch_index",
+    "result",
+];
+
+/// The records as the wire's CSV, `?format=csv` on the pull history answers with: the nine columns
+/// above, in the records' order, with the same worked-out outcomes the JSON carries. The deducible
+/// fields are off, as in the JSON — the pool from `gacha_type`, the item's name and the rarity from
+/// `item_id`. `id`, `request_no` and `result` are empty where they're null on the wire
+pub fn write_wire(records: &[PullJson]) -> String {
+    let mut out = WIRE_COLUMNS.join(",");
+    out.push('\n');
+    for record in records {
+        let fields = [
+            record.id.clone().unwrap_or_default(),
+            record.uid.to_string(),
+            record.gacha_type.to_string(),
+            record.gacha_id.to_string(),
+            record.item_id.to_string(),
+            record.time.clone(),
+            record.request_no.map_or_else(String::new, |n| n.to_string()),
+            record.batch_index.to_string(),
+            record.result.unwrap_or_default().to_string(),
         ];
         let row: Vec<String> = fields.iter().map(|field| quoted(field)).collect();
         out.push_str(&row.join(","));
@@ -283,6 +328,45 @@ mod tests {
             row: None,
             ..pull(Some(67), 1006, 5, 1_700_000_000)
         }]);
+    }
+
+    #[test]
+    fn the_wire_form_round_trips() {
+        let record = |id: Option<&str>, result: Option<&'static str>| PullJson {
+            id: id.map(str::to_string),
+            uid: 801234567,
+            gacha_type: 11,
+            gacha_id: 2142,
+            item_id: 1006,
+            time: "2023-11-14T22:13:20Z".into(),
+            request_no: Some(12),
+            batch_index: 0,
+            pity: 74,
+            row: Some(1),
+            result,
+            corrected: false,
+        };
+        let records = [record(Some("1700000000000000067"), Some("won")), record(None, None)];
+
+        let text = write_wire(&records);
+        assert_eq!(
+            text.lines().next(),
+            Some("id,uid,gacha_type,gacha_id,item_id,time,request_no,batch_index,result")
+        );
+        // The pull the game's history has reads back, its rarity looked up; the one without an id
+        // is skipped, as an import from anywhere else would be
+        let read = read(&text, |item| (item == 1006).then_some(5)).unwrap();
+        assert_eq!(read.pulls.len(), 1);
+        assert_eq!(read.without_id, 1);
+        let pull = &read.pulls[0];
+        assert_eq!(pull.id, Some(1_700_000_000_000_000_067));
+        assert_eq!(pull.pool, Pool::Character);
+        assert_eq!(pull.item_id, 1006);
+        assert_eq!(pull.rarity, 5);
+        assert_eq!(pull.request_no, Some(12));
+        assert_eq!(pull.time, crate::warps::from_second(1_700_000_000));
+        // The outcome tells what the banner featured
+        assert_eq!(read.rate_ups[&2142].items, [1006].into_iter().collect());
     }
 
     #[test]
