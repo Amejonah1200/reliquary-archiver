@@ -59,6 +59,10 @@ struct Args {
     #[arg(long, default_value_t = 120)]
     timeout: u64,
 
+    /// Continues reading from replay even if all of the export is ready (mainly used for debugging)
+    #[arg(short, long)]
+    keep_reading: bool,
+
     /// Host a websocket server to stream relic/lc updates in real-time.
     /// This also disables the timeout
     #[cfg(feature = "stream")]
