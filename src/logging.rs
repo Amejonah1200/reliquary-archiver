@@ -85,7 +85,7 @@ pub fn set_console_level(level: LevelFilter) {
     let filter = console_filter(directives_for_level(level));
     let result = handle.modify(|f| *f = filter);
     if let Err(e) = result {
-        tracing::error!("Failed to change log level: {}", e);
+        tracing::error!(%e, "could not change the log level");
     }
 }
 

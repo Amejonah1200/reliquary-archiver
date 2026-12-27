@@ -166,23 +166,23 @@ async fn main() {
     std::panic::set_hook(Box::new(move |panic_info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
         old_hook(panic_info);
-        error!("Backtrace: {:#?}", backtrace);
+        error!(backtrace = %backtrace, "a panic was caught");
     }));
 
     let args = parse_args();
 
     if let Err(e) = logging::tracing_init(args.verbose, args.log_path.as_deref(), args.json) {
-        error!("Could not create the log file: {}", e);
+        error!(%e, "could not create the log file");
         return;
     }
 
-    debug!(?args);
+    debug!(?args, "the arguments this run was given");
 
     #[cfg(feature = "warps")]
     if let Some(dir) = &args.data_dir
         && let Err(e) = dirs::set_data_dir(dir)
     {
-        error!("Could not use {} as the data folder: {}", dir.display(), e);
+        error!(%e, path = %dir.display(), "could not use this as the data folder");
         return;
     }
 
@@ -247,7 +247,7 @@ async fn run(args: Args) {
         && !std::env::var("NO_SELF_UPDATE").is_ok_and(|v| v == "1")
         && let Err(e) = update::update_interactive(args.auth_token.as_deref(), args.always_update)
     {
-        error!("Failed to update: {}", e);
+        error!(%e, "failed to update");
     }
 
     // The GUI explains why and offers to restart itself, the CLI asks right away
@@ -260,7 +260,7 @@ async fn run(args: Args) {
     let source_spec = match SourceSpec::try_from(&args) {
         Ok(spec) => spec,
         Err(err) => {
-            error!("Cannot start capturing: {}", err);
+            error!(%err, "cannot start capturing");
             return;
         }
     };

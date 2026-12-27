@@ -37,7 +37,7 @@ pub async fn run(args: Args, source: SourceSpec, shutdown: Shutdown) {
     }
 
     if let Some(log_path) = args.log_path {
-        info!("wrote logs to {}", log_path.display());
+        info!(path = %log_path.display(), "wrote logs");
     }
 }
 
