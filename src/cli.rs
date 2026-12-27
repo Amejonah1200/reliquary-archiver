@@ -153,6 +153,14 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         )
     });
 
+    tracing::debug!(
+        tap = source.is_tap(),
+        streaming,
+        export = !args.no_export,
+        poison_sources = source.poisons_sources(),
+        "the capture loop is set up"
+    );
+
     // Sources are dropped once they stop delivering readable packets, where other sources are
     // reading as well: a capture that reads everything through one source can't afford that
     let mut session = CaptureSession::new(manager, source.poisons_sources());
@@ -185,8 +193,11 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         for event in session.handle_packet(packet).await {
             match event {
                 SessionEvent::Capture(captured) => {
+                    tracing::debug!(uid = captured.uid, live = captured.live, event = ?captured.event, "what the capture learned, handing it on");
+
                     #[cfg(feature = "warps")]
                     if let Some(warps) = &warps {
+                        tracing::debug!(uid = captured.uid, "handing the capture event to the warp service");
                         warps.send(WarpCommand::Capture(captured.clone()));
                     }
 
@@ -196,6 +207,11 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
                             selected.send(Some(captured.uid)).ok();
                             info!(uid = captured.uid, "Auto-selected account for WebSocket streaming");
                         }
+                        tracing::debug!(
+                            uid = captured.uid,
+                            subscribers = captures.receiver_count(),
+                            "broadcast the capture event to WebSocket clients"
+                        );
                         captures.send(captured).ok();
                     }
 
@@ -238,7 +254,9 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         }
     }
 
-    session.export().await
+    let export = session.export().await;
+    tracing::debug!(exported = export.is_some(), "asked the session for the latest account's export");
+    export
 }
 
 async fn maybe_timeout(timeout: Option<Duration>) {

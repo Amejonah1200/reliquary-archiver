@@ -13,7 +13,7 @@ use reliquary::network::command::command_id::{PlayerLoginFinishScRsp, PlayerLogi
 use reliquary::network::command::{GameCommand, GameCommandError};
 use reliquary::network::{ConnectionPacket, ConnectionPacketError, GamePacket, GameSniffer, NetworkError};
 use reliquary_archiver::export::fribbels::Export;
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::accounts::{Captured, MultiAccountManager};
 use crate::capture::Packet;
@@ -137,6 +137,7 @@ impl CaptureSession {
             if let Some(key) = key {
                 if !self.merger.accept(source, key, now) {
                     // Another source got here first
+                    debug!(source, ?key, "another source delivered this message first, dropping the copy");
                     continue;
                 }
                 delivered += 1;
@@ -218,6 +219,13 @@ impl CaptureSession {
     }
 
     async fn handle_command(&mut self, conv_id: u32, command: GameCommand, events: &mut Vec<SessionEvent>) {
+        debug!(
+            conv_id,
+            command_id = command.command_id,
+            name = command.get_command_name(),
+            "routing a command to the exporter of this conversation"
+        );
+
         if command.command_id == PlayerLoginScRsp {
             info!(conv_id, "detected login start");
         }
@@ -228,6 +236,11 @@ impl CaptureSession {
 
         // Route command to the correct exporter
         let captured = self.manager.lock().await.read_command(conv_id, command);
+        debug!(
+            conv_id,
+            captured = captured.len(),
+            "the exporter reported what it learned from the command"
+        );
         events.extend(captured.into_iter().map(SessionEvent::Capture));
     }
 
