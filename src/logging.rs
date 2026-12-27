@@ -44,7 +44,8 @@ pub async fn wait_for_new_lines() {
 /// KCP errors) are often the only sign of why a capture got stuck, so they belong in screenshots.
 ///
 /// Targets match by prefix and the longest one wins, so `reliquary=warn` doesn't override
-/// `reliquary_archiver=info`.
+/// `reliquary_archiver=info`. That also lets accounting lines through when their target is
+/// `reliquary_archiver::gacha`.
 const DEFAULT_DIRECTIVES: &str = "reliquary_archiver=info,reliquary=warn,pktmon=warn";
 
 /// One step up from [`DEFAULT_DIRECTIVES`]. The libraries' info logs include every decoded
@@ -258,6 +259,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::debug!(target: "reliquary_archiver::session", "app debug");
             tracing::info!(target: "reliquary_archiver::session", "app info");
+            tracing::info!(target: "reliquary_archiver::gacha", "accounting line");
             tracing::info!(target: "reliquary::network", "library info");
             tracing::warn!(target: "reliquary::network::kcp", "library warning");
             tracing::info!(target: "pktmon::realtime", "pktmon info");
@@ -274,6 +276,8 @@ mod tests {
         assert!(output.contains("app info"));
         assert!(output.contains("library warning"));
         assert!(output.contains("pktmon warning"));
+        // The app's own info comes through whatever its target, matching the app's directive by prefix
+        assert!(output.contains("accounting line"));
         assert!(!output.contains("app debug"));
         assert!(!output.contains("library info"));
         assert!(!output.contains("pktmon info"));
