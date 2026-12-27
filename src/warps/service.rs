@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use reliquary_archiver::export::database::get_database;
-use reliquary_archiver::export::fribbels::CaptureEvent;
+use reliquary_archiver::export::fribbels::{CaptureEvent, GachaFunds, Material};
+use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -26,9 +27,11 @@ pub use super::notice::Notice;
 use super::notice::{Progress, Unavailable};
 use super::reconcile::{LiveKey, group_live, group_requests};
 use super::srs::{self, BackupError, Profile};
-use super::stats::{Correction, Corrections, Place, PoolStats, RecentPull, pool_stats, recorded_outcomes};
-use super::store::{AccountState, KeyOrigin, Store, StoredKey};
-use super::{Pool, Pull, Sources, csv, hour_of, shift};
+use super::stats::{
+    Correction, Corrections, Outcome, Place, PoolStats, RecentPull, RecordedPull, pool_stats, recorded_outcomes, recorded_pulls,
+};
+use super::store::{AccountState, KeyOrigin, Store, StoredBanner, StoredKey};
+use super::{Pool, Pull, Sources, csv, hour_of, item, shift};
 use crate::accounts::Captured;
 #[cfg(feature = "gui")]
 use crate::i18n::{self, Intl};
@@ -266,12 +269,15 @@ pub fn featured_first(a: &PoolBanner, b: &PoolBanner) -> std::cmp::Ordering {
 pub struct KeyState {
     pub origin: KeyOrigin,
     pub obtained_at: Timestamp,
+    /// When the game refused the key — expired or rejected — or `None` while it hasn't
+    pub refused_at: Option<Timestamp>,
 }
 
 impl KeyState {
-    /// Whether it's worth asking the history with
+    /// Whether it's worth asking the history with: the game hasn't refused it, and it's within
+    /// its 24-hour window
     pub fn usable(&self, now: Timestamp) -> bool {
-        now.duration_since(self.obtained_at) < KEY_LIFETIME
+        self.refused_at.is_none() && now.duration_since(self.obtained_at) < KEY_LIFETIME
     }
 }
 
@@ -1059,7 +1065,392 @@ fn key_state(key: &StoredKey) -> KeyState {
     KeyState {
         origin: key.origin,
         obtained_at: key.obtained_at,
+        refused_at: key.refused_at,
     }
+}
+
+/// One pull as the JSON history serves it: pure ids plus the facts only the server can compute —
+/// the outcome, the pity the pull was made at, the row corrections are pinned to, and whether a
+/// correction is pinned to it. The pool, the item's name and rarity come off: clients resolve them
+/// from `gacha_type` and `item_id` and the game data they bundle. `id` is a string: pull ids are
+/// 19-digit numbers that lose their last digits as a JavaScript number, and `time` an RFC 3339
+/// time in UTC
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PullJson {
+    pub id: Option<String>,
+    pub uid: u32,
+    /// The game's warp type number, as the history numbers it
+    pub gacha_type: u32,
+    pub gacha_id: u32,
+    pub item_id: u32,
+    pub time: String,
+    pub request_no: Option<u32>,
+    pub batch_index: u8,
+    /// The pity counter the pull was made at: the 4 star counter for a 4 star, the 5 star counter
+    /// otherwise
+    pub pity: u32,
+    /// The pull's database rowid, what corrections are pinned to — even for a pull the game's
+    /// history doesn't have yet, whose id is still null
+    pub row: Option<i64>,
+    /// `won`, `lost` or `guaranteed`, `None` when that isn't known from a record of the banner
+    pub result: Option<&'static str>,
+    /// Whether a correction is pinned to this pull, at or after its row, so the pity and outcome
+    /// are the user's. The corrected values are baked into `pity` and `result`; the flag says
+    /// *that* these numbers are user-set
+    pub corrected: bool,
+}
+
+impl PullJson {
+    fn from(pull: &Pull, record: &RecordedPull) -> Self {
+        Self {
+            id: pull.id.map(|id| id.to_string()),
+            uid: pull.uid,
+            gacha_type: pull.pool.gacha_type(),
+            gacha_id: pull.gacha_id,
+            item_id: pull.item_id,
+            time: pull.time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            request_no: pull.request_no,
+            batch_index: pull.batch_index,
+            pity: record.pity,
+            row: pull.row,
+            result: match record.outcome {
+                Outcome::Won => Some("won"),
+                Outcome::Lost => Some("lost"),
+                Outcome::Guaranteed => Some("guaranteed"),
+                _ => None,
+            },
+            corrected: record.corrected,
+        }
+    }
+}
+
+/// The pulls as the JSON history serves them, in the order given, which is sorted here the way
+/// the CSV export sorts them
+pub fn json_from_pulls(store: &Store, uid: u32, pulls: &mut [Pull]) -> Vec<PullJson> {
+    pulls.sort_by_key(Pull::sort_key);
+    let db = get_database();
+    let rate_ups = store.rate_ups().unwrap_or_else(|e| {
+        warn!(%e, "couldn't read what banners feature, serving without outcomes");
+        Default::default()
+    });
+    let complete = store.account(uid).is_ok_and(|account| history_complete(&account, pulls));
+    let corrections = store.corrections(uid).unwrap_or_else(|e| {
+        warn!(%e, "couldn't read the corrections, serving without them");
+        Default::default()
+    });
+    let records = recorded_pulls(pulls, &rate_ups, &corrections, complete, |item| db.warp_item_rarity(item));
+    pulls
+        .iter()
+        .zip(&records)
+        .map(|(pull, record)| PullJson::from(pull, record))
+        .collect()
+}
+
+/// A banner as `/info/banners` serves it: which warp it is, when it ran — `None` for one that
+/// doesn't end — and the items it features and gives on a lost 50/50, as bare ids clients resolve
+/// from the game data they bundle. A banner's own name is left out: neither the game's packets nor
+/// Star Rail Station's list has them
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BannerJson {
+    pub gacha_id: u32,
+    /// The game's warp type number, as the history numbers it
+    pub gacha_type: u32,
+    /// The banner's name to show: its pool's label, then the name of the 5 star it features —
+    /// nothing has a banner's own name, the game's packets and Star Rail Station's list alike, so
+    /// this stands in for one, the way the warp screen shows a pool's label over its featured
+    /// item's name. The label alone when no featured 5 star's name is known
+    pub title: String,
+    pub begin: Option<Timestamp>,
+    pub end: Option<Timestamp>,
+    /// The items with a raised rate, 5 and 4 stars
+    pub rate_up: Vec<u32>,
+    /// What it gives on a lost 50/50, as far as outcomes or a backup told
+    pub off: Vec<u32>,
+    /// The item the banner's art is filed under: hsr-warp-art, the source of the game's banner
+    /// art, keeps each banner's layers under the 5 star it features rather than under the
+    /// banner's own id. `None` when the banner features no 5 star the baked data rates
+    pub art_item: Option<u32>,
+}
+
+/// Every banner the database knows that belongs to a warp this version knows, by gacha id
+pub fn banners_json(store: &Store) -> rusqlite::Result<Vec<BannerJson>> {
+    Ok(store.banners()?.into_iter().filter_map(banner_json_of).collect())
+}
+
+/// The banner `gacha_id`, when the database knows it and it belongs to a warp this version knows
+pub fn banner_json(store: &Store, gacha_id: u32) -> rusqlite::Result<Option<BannerJson>> {
+    Ok(store
+        .banners()?
+        .into_iter()
+        .find(|banner| banner.gacha_id == gacha_id)
+        .and_then(banner_json_of))
+}
+
+fn banner_json_of(banner: StoredBanner) -> Option<BannerJson> {
+    let pool = Pool::from_gacha_id(banner.gacha_id)?;
+    let db = get_database();
+    // The 5 star the banner features, by the baked data's rating: its name heads the title, and
+    // its id is what the banner's art is filed under
+    let featured = banner.rate_up.iter().find(|item| db.warp_item_rarity(**item) == Some(5));
+    let art_item = featured.copied();
+    let name = featured.and_then(|item| db.warp_item_name(*item)).filter(|name| !name.is_empty());
+    let title = match name {
+        Some(name) => format!("{} — {}", pool.label(), name),
+        None => pool.label().to_string(),
+    };
+    Some(BannerJson {
+        gacha_id: banner.gacha_id,
+        gacha_type: pool.gacha_type(),
+        title,
+        begin: banner.begin,
+        end: banner.end,
+        rate_up: banner.rate_up,
+        off: banner.off,
+        art_item,
+    })
+}
+
+/// An account as `GET /accounts` and `GET /accounts/{uid}` serve it: which account the archiver
+/// holds, who plays it, how much of its history it has, what it was bought with, and how fresh it
+/// is. The list and the profile are the same object
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AccountJson {
+    pub uid: u32,
+    /// Who plays it, as its last login says; null until a login has been seen
+    pub nickname: Option<String>,
+    pub level: Option<u32>,
+    pub world_level: Option<u32>,
+    /// The Trailblazer's character id — 8000 and up, one per path and gender — which clients
+    /// resolve from their game data; null until a capture has recorded it
+    pub trailblazer: Option<u32>,
+    /// How many pulls the archiver holds for the account
+    pub pulls: usize,
+    /// When its newest pull was made; null for an account with no pulls
+    pub newest_pull: Option<Timestamp>,
+    /// What the account was bought with, from the live capture or the saved export
+    pub funds: FundsJson,
+    /// The newest time anything was received of the account — a pull, a sync, a saved export, a
+    /// key; null when nothing records it
+    pub last_seen: Option<Timestamp>,
+    /// When its export was last saved
+    pub last_export: Option<Timestamp>,
+}
+
+/// What the account was bought with, as one object: the currencies the game counts, and the passes
+/// and starlight its bag holds
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct FundsJson {
+    pub stellar_jade: u32,
+    pub oneric_shards: u32,
+    /// Star Rail Pass, material 101 — for the standard and departure warps
+    pub standard_passes: u32,
+    /// Star Rail Special Pass, material 102 — for the event warps
+    pub special_passes: u32,
+    /// Undying Starlight, material 252 — the planner converts it to passes at 20:1 itself
+    pub starlight: u32,
+}
+
+impl FundsJson {
+    /// What the account was bought with, from the holdings the capture or the saved export has:
+    /// the currencies as they are, and the passes and starlight as stacks of the bag — zero apiece
+    /// when the bag doesn't hold them
+    pub fn from_holdings(funds: GachaFunds, materials: &[Material]) -> Self {
+        let count = |id: u32| {
+            materials
+                .iter()
+                .find(|material| material.id == id)
+                .map(|material| material.count)
+                .unwrap_or(0)
+        };
+        Self {
+            stellar_jade: funds.stellar_jade,
+            oneric_shards: funds.oneric_shards,
+            standard_passes: count(item::PASS),
+            special_passes: count(item::SPECIAL_PASS),
+            starlight: count(item::UNDYING_STARLIGHT),
+        }
+    }
+}
+
+/// One pool's standing and record, as `GET /accounts/{uid}/gacha` serves it
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PoolStandingJson {
+    /// The game's warp type number, as the history numbers it
+    pub gacha_type: u32,
+    /// Pulls since the last 5 star and 4 star
+    pub pity5: u32,
+    pub pity4: u32,
+    /// Whether the next 5 star (4 star) is guaranteed to be featured, when that's known
+    pub guarantee5: Option<bool>,
+    pub guarantee4: Option<bool>,
+    /// How many pulls the pool holds, and how many were 5 stars and 4 stars
+    pub total: usize,
+    pub count5: usize,
+    pub count4: usize,
+    /// The average pity the pool's 5 stars and 4 stars came at
+    pub avg_pity5: Option<f32>,
+    pub avg_pity4: Option<f32>,
+    /// The 50/50s won and lost, over the 5 stars where it's known, and the same for a banner's
+    /// rate-up 4 stars; the guaranteed and the unknown are out of both
+    pub won5: usize,
+    pub lost5: usize,
+    pub won4: usize,
+    pub lost4: usize,
+    /// What the counters were set to before the pool's first pull, when the user said; null when
+    /// they never did
+    pub carried_in: Option<CorrectionJson>,
+    /// The pulls may not reach back to the account's first warp, and nothing was said of what came
+    /// before them: the oldest pity may be short
+    pub starts_unknown: bool,
+}
+
+/// How the account's warps stand, without the resources that ride with it on the wire: each
+/// pool's standing and record
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GachaStandingJson {
+    /// Every pool with pulls, plus character, light cone and standard always
+    pub pools: Vec<PoolStandingJson>,
+    /// Live pulls waiting for the history
+    pub unconfirmed: usize,
+    /// The account's warp request counter as of the latest pull seen live
+    pub request_counter: Option<u32>,
+}
+
+/// The account's warps' standing: each pool's pity, guarantees and record, worked out over the
+/// whole history including the user's corrections. Which banner a pool's standing belongs to is
+/// `/info/banners`'s business, and isn't here
+pub fn gacha_json(store: &Store, uid: u32) -> rusqlite::Result<GachaStandingJson> {
+    let pulls = store.pulls(uid)?;
+    let rate_ups = store.rate_ups()?;
+    let refs: Vec<&Pull> = pulls.iter().collect();
+    let db = get_database();
+    let account = store.account(uid)?;
+    let complete = history_complete(&account, &pulls);
+    let corrections = store.corrections(uid)?;
+    let no_corrections = Corrections::new();
+
+    let pools: Vec<PoolStandingJson> = Pool::ALL
+        .iter()
+        .filter(|&&pool| matches!(pool, Pool::Character | Pool::LightCone | Pool::Standard) || pulls.iter().any(|p| p.pool == pool))
+        .map(|&pool| {
+            let corrections = corrections.get(&pool).unwrap_or(&no_corrections);
+            let stats = pool_stats(pool, &refs, &rate_ups, corrections, complete, |item| db.warp_item_rarity(item));
+            PoolStandingJson {
+                gacha_type: pool.gacha_type(),
+                pity5: stats.pity5,
+                pity4: stats.pity4,
+                guarantee5: stats.guarantee5,
+                guarantee4: stats.guarantee4,
+                total: stats.total,
+                count5: stats.count5,
+                count4: stats.count4,
+                avg_pity5: stats.avg_pity5,
+                avg_pity4: stats.avg_pity4,
+                won5: stats.won5,
+                // The played ones the record can tell went one way or the other
+                lost5: stats.played5 - stats.won5,
+                won4: stats.won4,
+                lost4: stats.played4 - stats.won4,
+                carried_in: stats.carried_in.as_ref().map(correction_json),
+                starts_unknown: stats.starts_unknown,
+            }
+        })
+        .collect();
+
+    Ok(GachaStandingJson {
+        pools,
+        unconfirmed: pulls.iter().filter(|p| p.id.is_none()).count(),
+        request_counter: account.request_counter,
+    })
+}
+
+/// A correction as the record serves it and as `PUT /gacha/corrections` takes it: what the user
+/// said the counters and a 50/50 were
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CorrectionJson {
+    pub pity5: Option<u32>,
+    pub pity4: Option<u32>,
+    pub guarantee5: Option<bool>,
+    pub guarantee4: Option<bool>,
+    /// `won`, `lost` or `guaranteed`, null when the correction didn't say how a 50/50 went
+    pub outcome: Option<&'static str>,
+}
+
+/// A correction as the wire serves it, the outcome in the same words the pulls and the corrections
+/// route use
+fn correction_json(correction: &Correction) -> CorrectionJson {
+    CorrectionJson {
+        pity5: correction.pity5,
+        pity4: correction.pity4,
+        guarantee5: correction.guarantee5,
+        guarantee4: correction.guarantee4,
+        outcome: match correction.outcome {
+            Some(Outcome::Won) => Some("won"),
+            Some(Outcome::Lost) => Some("lost"),
+            Some(Outcome::Guaranteed) => Some("guaranteed"),
+            _ => None,
+        },
+    }
+}
+
+/// Whether the archiver is keeping an account up to date, as `GET /accounts/{uid}/status` serves
+/// it: its own machinery — the key it syncs with, when it last synced and what went wrong when it
+/// didn't, and when it next looks at the history, all of it belonging to the key. An account it
+/// has never heard of answers with an empty `key` rather than a 404, like `/gacha`
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StatusJson {
+    pub uid: u32,
+    /// The keys it holds for the account, keyed by the type of key it holds
+    pub key: StatusKeysJson,
+}
+
+/// The keys `/status` serves, keyed by the type of key it holds — `"authkey"` today, room for
+/// others as they come. Empty for an account the archiver has never heard of: a key once held
+/// stays here, expired or refused, until a new one replaces it
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StatusKeysJson {
+    /// The authkey it syncs with — where it came from, when it got it, whether it still works,
+    /// when it last synced and what went wrong when it didn't, and when the history is next
+    /// looked at — or nothing when the account never had one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authkey: Option<KeyJson>,
+}
+
+/// The authkey `/status` serves: everything belonging to the key — where it came from, when the
+/// archiver got it, whether it still works, the last sync and its error, and the next look
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct KeyJson {
+    pub origin: KeyOrigin,
+    pub obtained_at: Timestamp,
+    /// Whether it's worth asking the history with: within its 24-hour window, and the game hasn't
+    /// refused it
+    pub valid: bool,
+    /// When it last synced, and what went wrong when it didn't
+    pub last_sync: Option<Timestamp>,
+    pub last_error: Option<String>,
+    /// When the history is next looked at for the live pulls waiting, null when none wait or the
+    /// key no longer works
+    pub next_look: Option<Timestamp>,
+}
+
+pub fn status_json(store: &Store, uid: u32, now: Timestamp) -> rusqlite::Result<StatusJson> {
+    let account = store.account(uid)?;
+    let next_look = next_look_for(store, uid, now)?;
+    let authkey = store.authkey(uid)?.map(|key| {
+        let state = key_state(&key);
+        KeyJson {
+            origin: state.origin,
+            obtained_at: state.obtained_at,
+            valid: state.usable(now),
+            last_sync: account.last_sync,
+            last_error: account.last_error.clone(),
+            next_look,
+        }
+    });
+    Ok(StatusJson {
+        uid,
+        key: StatusKeysJson { authkey },
+    })
 }
 
 #[cfg(test)]
@@ -1179,6 +1570,391 @@ mod tests {
 
     use super::*;
     use crate::warps::stats::{Featured, RateUps};
+
+    #[test]
+    fn the_json_history_serves_ids_as_strings_and_times_as_rfc_3339() {
+        const UID: u32 = 801234567;
+        let mut store = Store::open_in_memory().unwrap();
+        let pull = Pull {
+            id: Some(1_700_000_000_000_000_067),
+            uid: UID,
+            pool: Pool::Character,
+            gacha_id: 2142,
+            item_id: 1006,
+            rarity: 5,
+            time: crate::warps::from_second(1_700_000_000),
+            request_no: None,
+            batch_index: 0,
+            sources: Sources::API,
+            row: None,
+        };
+        store.merge_history(UID, &[pull], Sources::API).unwrap();
+        let mut pulls = store.pulls(UID).unwrap();
+        let records = json_from_pulls(&store, UID, &mut pulls);
+        assert_eq!(records.len(), 1);
+        let json = serde_json::to_value(&records[0]).unwrap();
+        // The 19-digit id would lose its last digits as a JavaScript number, so it's a string
+        assert_eq!(json["id"], serde_json::json!("1700000000000000067"));
+        assert_eq!(json["time"], serde_json::json!("2023-11-14T22:13:20Z"));
+        assert_eq!(json["uid"], serde_json::json!(UID));
+        assert_eq!(json["gacha_type"], serde_json::json!(11));
+        assert_eq!(json["gacha_id"], serde_json::json!(2142));
+        assert_eq!(json["item_id"], serde_json::json!(1006));
+        // The pity the pull was made at, the row corrections are pinned to, and that no
+        // correction is pinned to it
+        assert_eq!(json["pity"], serde_json::json!(1));
+        assert_eq!(json["row"], serde_json::json!(1));
+        assert_eq!(json["corrected"], serde_json::json!(false));
+        // Nothing is known of the banner's rate ups, so there's no outcome
+        assert_eq!(json["result"], serde_json::Value::Null);
+        assert_eq!(json["request_no"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_funds_are_the_currencies_as_they_are_and_the_passes_and_starlight_the_bag_holds() {
+        let materials = [
+            Material {
+                id: 2,
+                name: "Credit".into(),
+                count: 50,
+                expire_time: None,
+            },
+            Material {
+                id: item::PASS,
+                name: "Pass".into(),
+                count: 7,
+                expire_time: None,
+            },
+            Material {
+                id: item::SPECIAL_PASS,
+                name: "Special Pass".into(),
+                count: 12,
+                expire_time: None,
+            },
+            Material {
+                id: item::UNDYING_STARLIGHT,
+                name: "Undying Starlight".into(),
+                count: 41,
+                expire_time: None,
+            },
+        ];
+        let funds = FundsJson::from_holdings(
+            GachaFunds {
+                stellar_jade: 100,
+                oneric_shards: 5,
+            },
+            &materials,
+        );
+        assert_eq!(funds, FundsJson {
+            stellar_jade: 100,
+            oneric_shards: 5,
+            standard_passes: 7,
+            special_passes: 12,
+            starlight: 41,
+        });
+
+        // An empty bag holds no passes and no starlight, and the currencies stand as they are
+        assert_eq!(FundsJson::from_holdings(GachaFunds::default(), &[]), FundsJson::default());
+    }
+
+    #[test]
+    fn the_banner_info_serves_what_the_database_knows() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_known_banners(&[Banner {
+                gacha_id: 2142,
+                begin: crate::warps::from_second(1_790_000_000),
+                end: Some(crate::warps::from_second(1_792_000_000)),
+                rate_up: vec![1511, 1213],
+            }])
+            .unwrap();
+        // What outcomes told about the banner joins what the game described
+        let mut learned = RateUps::new();
+        learned.insert(2142, Featured {
+            items: [1511].into_iter().collect(),
+            not: [1501].into_iter().collect(),
+        });
+        store.add_rate_ups(&learned).unwrap();
+
+        let banners = banners_json(&store).unwrap();
+        assert_eq!(banners.len(), 1);
+        let banner = &banners[0];
+        assert_eq!(banner.gacha_id, 2142);
+        assert_eq!(banner.gacha_type, 11);
+        assert_eq!(banner.begin, Some(crate::warps::from_second(1_790_000_000)));
+        assert_eq!(banner.end, Some(crate::warps::from_second(1_792_000_000)));
+        // What the banner features are bare ids; clients resolve names and rarities from the game
+        // data they bundle
+        assert_eq!(banner.rate_up, [1511, 1213]);
+        assert_eq!(banner.off, [1501]);
+        // On the wire the banner is exactly these fields: no pool label, no per-item names or
+        // rarities — the gacha type keys the pool, the ids resolve themselves
+        let json = serde_json::to_value(banner).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [
+            "art_item",
+            "begin",
+            "end",
+            "gacha_id",
+            "gacha_type",
+            "off",
+            "rate_up",
+            "title"
+        ]);
+        assert_eq!(json["rate_up"], serde_json::json!([1511, 1213]));
+        assert_eq!(json["off"], serde_json::json!([1501]));
+
+        assert_eq!(banner_json(&store, 2142).unwrap().map(|b| b.gacha_id), Some(2142));
+        assert_eq!(banner_json(&store, 9999).unwrap(), None);
+    }
+
+    #[test]
+    fn the_banner_title_names_its_pool_and_the_five_star_it_features() {
+        // A 5 star the baked game data knows of by both name and rating, whatever this build's
+        // data holds
+        let five = (1001..2000)
+            .find(|id| get_database().warp_item_rarity(*id) == Some(5) && get_database().warp_item_name(*id).is_some())
+            .unwrap();
+        let name = get_database().warp_item_name(five).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_known_banners(&[
+                Banner {
+                    gacha_id: 2142,
+                    begin: crate::warps::from_second(1_790_000_000),
+                    end: None,
+                    rate_up: vec![five, 1213],
+                },
+                Banner {
+                    gacha_id: 2143,
+                    begin: crate::warps::from_second(1_790_000_000),
+                    end: None,
+                    rate_up: vec![],
+                },
+            ])
+            .unwrap();
+
+        let banners = banners_json(&store).unwrap();
+        // The featured 5 star's name follows the pool's label
+        assert_eq!(banners[0].title, format!("Character — {name}"));
+        // A banner with no rate ups shows its label alone
+        assert_eq!(banners[1].title, "Character");
+    }
+
+    #[test]
+    fn the_banner_points_at_the_item_its_art_is_filed_under() {
+        // A 5 star and a 4 star the baked game data rates, whatever this build's data holds
+        let five = (1001..2000).find(|id| get_database().warp_item_rarity(*id) == Some(5)).unwrap();
+        let four = (1001..2000).find(|id| get_database().warp_item_rarity(*id) == Some(4)).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_known_banners(&[
+                Banner {
+                    gacha_id: 2142,
+                    begin: crate::warps::from_second(1_790_000_000),
+                    end: None,
+                    rate_up: vec![four, five],
+                },
+                Banner {
+                    gacha_id: 2143,
+                    begin: crate::warps::from_second(1_790_000_000),
+                    end: None,
+                    rate_up: vec![],
+                },
+            ])
+            .unwrap();
+
+        let banners = banners_json(&store).unwrap();
+        // The art is filed under the 5 star, wherever it sits among the rate ups
+        assert_eq!(banners[0].art_item, Some(five));
+        // A banner with no 5 star the data rates points at nothing
+        assert_eq!(banners[1].art_item, None);
+    }
+
+    #[test]
+    fn the_gacha_standing_is_each_pool_s_pity_and_guarantees() {
+        const UID: u32 = 801234567;
+        // A 5 star the baked game data rates, whatever this build's data holds
+        let five = (1001..2000).find(|id| get_database().warp_item_rarity(*id) == Some(5)).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        // A banner the record knows its 5 star among the rate-ups, so the pull's outcome is one
+        // the record can tell
+        store
+            .add_known_banners(&[Banner {
+                gacha_id: 2142,
+                begin: crate::warps::from_second(1_699_999_000),
+                end: None,
+                rate_up: vec![five],
+            }])
+            .unwrap();
+        store
+            .merge_history(
+                UID,
+                &[Pull {
+                    id: Some(1_700_000_000_000_000_067),
+                    uid: UID,
+                    pool: Pool::Character,
+                    gacha_id: 2142,
+                    item_id: five,
+                    rarity: 5,
+                    time: crate::warps::from_second(1_700_000_000),
+                    request_no: None,
+                    batch_index: 0,
+                    sources: Sources::API,
+                    row: None,
+                }],
+                Sources::API,
+            )
+            .unwrap();
+        // The history reaches back to the account's first warp
+        store.set_request_counter(UID, 0).unwrap();
+
+        let standing = gacha_json(&store, UID).unwrap();
+        // Character, light cone and standard stand whether they've been pulled on or not; the
+        // departure and collaboration pools don't until they have
+        assert_eq!(standing.pools.iter().map(|pool| pool.gacha_type).collect::<Vec<_>>(), [11, 12, 1]);
+        let character = &standing.pools[0];
+        assert_eq!((character.total, character.count5, character.count4), (1, 1, 0));
+        // The one pull was the 5 star, so nothing has come since it, and the 4 star counter has
+        // never been reset
+        assert_eq!((character.pity5, character.pity4), (0, 1));
+        assert_eq!((standing.unconfirmed, standing.request_counter), (0, Some(0)));
+    }
+
+    #[test]
+    fn the_standing_carries_the_record_beside_it() {
+        use crate::warps::stats::POOL_START;
+
+        const UID: u32 = 801234567;
+        let pull = |uid: u32| Pull {
+            id: Some(1_700_000_000_000_000_067),
+            uid,
+            pool: Pool::Character,
+            gacha_id: 2142,
+            item_id: 1006,
+            rarity: 5,
+            time: crate::warps::from_second(1_700_000_000),
+            request_no: None,
+            batch_index: 0,
+            sources: Sources::API,
+            row: None,
+        };
+
+        // The history reaches back to the account's first warp, the user said what the counters
+        // were carried in at before the pool's first pull, and the 5 star's 50/50 went
+        let mut kept = Store::open_in_memory().unwrap();
+        kept.merge_history(UID, &[pull(UID)], Sources::API).unwrap();
+        kept.set_request_counter(UID, 0).unwrap();
+        let row = kept.pulls(UID).unwrap()[0].row.unwrap();
+        kept.set_correction(UID, Pool::Character, POOL_START, Place::After, &Correction {
+            pity5: Some(40),
+            pity4: Some(7),
+            ..Default::default()
+        })
+        .unwrap();
+        kept.set_correction(UID, Pool::Character, row, Place::At, &Correction {
+            outcome: Some(Outcome::Won),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let standing = gacha_json(&kept, UID).unwrap();
+        assert_eq!(standing.pools.iter().map(|pool| pool.gacha_type).collect::<Vec<_>>(), [11, 12, 1]);
+        let character = &standing.pools[0];
+        // The carried-in start counts towards the pull that came after it
+        assert_eq!(character.avg_pity5, Some(41.0));
+        // The user's correction says the 50/50 went, and counts in the record
+        assert_eq!((character.won5, character.lost5), (1, 0));
+        assert_eq!(
+            character.carried_in,
+            Some(CorrectionJson {
+                pity5: Some(40),
+                pity4: Some(7),
+                guarantee5: None,
+                guarantee4: None,
+                outcome: None,
+            })
+        );
+        assert!(!character.starts_unknown);
+
+        // Another account whose history doesn't reach back, and nothing was said of what came
+        // before: the oldest pity may be short. Its pull's id ends in its uid's last digits, as
+        // ids do
+        let mut partial = Store::open_in_memory().unwrap();
+        partial
+            .merge_history(
+                UID + 1,
+                &[Pull {
+                    id: Some(1_700_000_000_000_000_068),
+                    ..pull(UID + 1)
+                }],
+                Sources::API,
+            )
+            .unwrap();
+        let standing = gacha_json(&partial, UID + 1).unwrap();
+        let character = &standing.pools[0];
+        assert!(character.starts_unknown);
+        assert_eq!(character.carried_in, None);
+        assert_eq!(character.avg_pity5, Some(1.0));
+    }
+
+    #[test]
+    fn the_status_serves_the_key_the_sync_and_the_next_look() {
+        let at = crate::warps::from_second;
+        const UID: u32 = 801234567;
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .set_authkey(
+                UID,
+                &HistoryKey::for_region(false, "authkey".into()),
+                KeyOrigin::Capture,
+                at(9 * 3600),
+            )
+            .unwrap();
+        // The sync at 09:00 went well, the one after it failed
+        store.set_synced(UID, at(9 * 3600), None).unwrap();
+        store.set_synced(UID, at(9 * 3600 + 1800), Some("the history said no")).unwrap();
+        store
+            .record_live(UID, &fribbels::Pull {
+                gacha_id: 2142,
+                request_no: Some(1576),
+                captured_at: at(8 * 3600 + 5 * 60),
+                banner: None,
+                items: vec![fribbels::PulledItem {
+                    item_id: 20011,
+                    rarity: Some(3),
+                }],
+            })
+            .unwrap();
+
+        let now = at(10 * 3600);
+        let status = status_json(&store, UID, now).unwrap();
+        assert_eq!(status.uid, UID);
+        let key = status.key.authkey.as_ref().unwrap();
+        assert_eq!(key.origin, KeyOrigin::Capture);
+        assert_eq!(key.obtained_at, at(9 * 3600));
+        // An hour old, inside its window, and the game hasn't refused it
+        assert!(key.valid);
+        assert_eq!(key.last_sync, Some(at(9 * 3600)));
+        assert_eq!(key.last_error.as_deref(), Some("the history said no"));
+        // The 08:05 pull is in the 08:00 hour, published by 09:45; now is past that, so the
+        // history is looked at again in ten minutes
+        assert_eq!(key.next_look, Some(at(10 * 3600 + 600)));
+
+        // A key the game has refused stays here, marked: not worth asking the history with, and
+        // no next look planned
+        store.refuse_authkey(UID, now).unwrap();
+        let status = status_json(&store, UID, now).unwrap();
+        let key = status.key.authkey.as_ref().unwrap();
+        assert!(!key.valid);
+        assert_eq!(key.next_look, None);
+
+        // An account never heard of answers with an empty key rather than an error
+        let stranger = status_json(&store, UID + 1, now).unwrap();
+        assert_eq!(stranger.uid, UID + 1);
+        assert_eq!(stranger.key.authkey, None);
+    }
 
     #[tokio::test]
     async fn a_sync_that_cant_start_still_ends_busy() {
