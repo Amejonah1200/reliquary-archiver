@@ -7,7 +7,6 @@
 //! apart in most cases.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use serde_json::Value;
 
@@ -47,11 +46,6 @@ impl Profile {
 pub enum BackupError {
     File(std::io::Error),
     NotABackup,
-}
-
-pub fn read(path: &Path) -> Result<Vec<Profile>, BackupError> {
-    let text = std::fs::read_to_string(path).map_err(BackupError::File)?;
-    parse(&text)
 }
 
 pub fn parse(text: &str) -> Result<Vec<Profile>, BackupError> {
@@ -257,7 +251,7 @@ mod tests {
         let Ok(path) = std::env::var("SRS_BACKUP") else {
             return;
         };
-        let profiles = read(Path::new(&path)).unwrap();
+        let profiles = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         for profile in &profiles {
             println!(
                 "{} {:?}: {} pulls, suffix {:?}, {} banners with rate-ups",

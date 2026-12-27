@@ -1222,7 +1222,7 @@ fn profile_picker(pick: &crate::gui::state::ProfilePick, intl: &Intl, t: &Theme)
             .child(
                 pill(&format!("pick-{}", profile.key), &import, Pill::Secondary)
                     .enabled(profile.fits)
-                    .build(t, move |s: &mut Ui, _| s.choose_profile(Some(key.clone()))),
+                    .build(t, move |s: &mut Ui, tx: &mut Tx| s.choose_profile(Some(key.clone()), tx)),
             )
     });
     let title = format_message!(
@@ -1258,7 +1258,7 @@ fn profile_picker(pick: &crate::gui::state::ProfilePick, intl: &Intl, t: &Theme)
                 row()
                     .w_full()
                     .child(el().grow(1.0))
-                    .child(pill("cancel-pick", &cancel, Pill::Quiet).build(t, |s: &mut Ui, _| s.choose_profile(None))),
+                    .child(pill("cancel-pick", &cancel, Pill::Quiet).build(t, |s: &mut Ui, tx: &mut Tx| s.choose_profile(None, tx))),
             ),
     )
 }

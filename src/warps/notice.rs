@@ -51,7 +51,7 @@ pub enum Notice {
     BackupEmpty,
     /// A file to import couldn't be read
     Unreadable {
-        path: PathBuf,
+        path: Option<PathBuf>,
         error: String,
     },
     /// A file to import isn't a Star Rail Station backup
@@ -574,7 +574,10 @@ impl Notice {
             | Notice::ExportUnreadable(error)
             | Notice::CsvImportFailed(error)
             | Notice::CorrectionFailed(error) => error.clone(),
-            Notice::Unreadable { path, error } | Notice::ExportFailed { path, error } => format!("{}: {error}", path.display()),
+            Notice::Unreadable { path: Some(path), error } | Notice::ExportFailed { path, error } => {
+                format!("{}: {error}", path.display())
+            }
+            Notice::Unreadable { path: None, error } => error.clone(),
             Notice::NotABackup => format_message!(
                 intl,
                 id: "notice.not-a-backup.detail",

@@ -157,6 +157,9 @@ pub struct Warps {
     pub link_edit: TextEdit,
     /// A backup with several profiles waiting for the user to pick one
     pub choose: Option<ProfilePick>,
+    /// The backup file an import was asked from, and the account it goes into: the command
+    /// carries the file's bytes, and a profile pick re-reads the file
+    import_stash: Option<(PathBuf, u32)>,
     /// The account picked on the warp screen, in place of the one logged in
     pub viewing: Option<u32>,
     /// The warp screen's account switcher is open
@@ -385,6 +388,7 @@ impl Default for Warps {
             art_pools: Vec::new(),
             link_edit: TextEdit::new(""),
             choose: None,
+            import_stash: None,
             viewing: None,
             switcher_open: false,
             funds_open: false,
@@ -1323,7 +1327,16 @@ impl Ui {
                 let (title, detail) = (notice.title(&self.intl), notice.detail(&self.intl));
                 self.notify(title, detail, notice.tone().is_error(), None, tx);
             }
-            WarpUpdate::ChooseProfile { path, uid, profiles } => {
+            WarpUpdate::ChooseProfile { uid, profiles } => {
+                // The command carried the file's bytes; a profile pick re-reads the file, so its
+                // path was stashed when the import was asked for
+                let stashed = self.warps.import_stash.take();
+                let path = stashed.filter(|(_, stashed_uid)| *stashed_uid == uid).map(|(path, _)| path);
+                let Some(path) = path else {
+                    // The file stashed isn't this backup's, or there is none: the pick has nothing to re-read
+                    self.notify_error("The backup file is gone", "Pick the backup again to choose from its profiles", tx);
+                    return;
+                };
                 self.warps.choose = Some(ProfilePick { path, uid, profiles });
                 // The pick is on the warp screen's import and export page, under where backups are imported
                 self.screen = Screen::Warps;
@@ -1372,9 +1385,21 @@ impl Ui {
             }
             .filter(files, &["dat"])
         };
-        self.warp_file(tx, Dialog::Open, options, |s, path, uid| {
-            s.warps.choose = None;
-            s.warp_command(WarpCommand::ImportSrs { path, uid, profile: None });
+        self.warp_file(tx, Dialog::Open, options, |s, path, uid, tx| {
+            match std::fs::read(&path) {
+                Ok(content) => {
+                    s.warps.choose = None;
+                    // The file's bytes ride the command; a profile pick re-reads the file, so its
+                    // path and account are stashed for it
+                    s.warps.import_stash = Some((path, uid));
+                    s.warp_command(WarpCommand::ImportSrs {
+                        content,
+                        uid,
+                        profile: None,
+                    });
+                }
+                Err(e) => s.notify_error("The backup couldn't be read", e.to_string(), tx),
+            }
         });
     }
 
@@ -1399,7 +1424,7 @@ impl Ui {
             }
             .filter(files, &["csv"])
         };
-        self.warp_file(tx, Dialog::Save, options, |s, path, uid| {
+        self.warp_file(tx, Dialog::Save, options, |s, path, uid, _tx| {
             s.warp_command(WarpCommand::ExportCsv { path, uid });
         });
     }
@@ -1421,20 +1446,23 @@ impl Ui {
             }
             .filter(files, &["csv"])
         };
-        self.warp_file(tx, Dialog::Open, options, |s, path, uid| {
-            s.warp_command(WarpCommand::ImportCsv { path, uid });
+        self.warp_file(tx, Dialog::Open, options, |s, path, uid, tx| match std::fs::read(&path) {
+            Ok(content) => {
+                s.warp_command(WarpCommand::ImportCsv { content, uid });
+            }
+            Err(e) => s.notify_error("The history couldn't be read", e.to_string(), tx),
         });
     }
 
     /// Asks for a file, in the dialog `options` makes for the account, then hands `then` the path
-    /// picked and the account: for an import the one typed in to import into, for an export the
-    /// one the tracker shows
+    /// picked, the account, and `tx` to report with: for an import the one typed in to import
+    /// into, for an export the one the tracker shows
     fn warp_file(
         &mut self,
         tx: &mut Tx,
         dialog: Dialog,
         options: impl FnOnce(u32) -> FileDialogOptions,
-        then: impl FnOnce(&mut Ui, PathBuf, u32) + 'static,
+        then: impl FnOnce(&mut Ui, PathBuf, u32, &mut Tx) + 'static,
     ) {
         let uid = match dialog {
             Dialog::Open => self.import_target(),
@@ -1446,7 +1474,7 @@ impl Ui {
         let options = options(uid);
         let answered = move |s: &mut Ui, result, tx: &mut Tx| {
             if let Some(path) = s.dialog_path(result, tx) {
-                then(s, path, uid);
+                then(s, path, uid, tx);
             }
         };
         match dialog {
@@ -1455,16 +1483,23 @@ impl Ui {
         }
     }
 
-    pub fn choose_profile(&mut self, key: Option<String>) {
+    pub fn choose_profile(&mut self, key: Option<String>, tx: &mut Tx) {
         let Some(pick) = self.warps.choose.take() else {
             return;
         };
         if let Some(key) = key {
-            self.warp_command(WarpCommand::ImportSrs {
-                path: pick.path,
-                uid: pick.uid,
-                profile: Some(key),
-            });
+            // The command carries the file's bytes: the file is read again, as the import that
+            // asked for the pick read it
+            match std::fs::read(&pick.path) {
+                Ok(content) => {
+                    self.warp_command(WarpCommand::ImportSrs {
+                        content,
+                        uid: pick.uid,
+                        profile: Some(key),
+                    });
+                }
+                Err(e) => self.notify_error("The backup couldn't be read", e.to_string(), tx),
+            }
         }
     }
 

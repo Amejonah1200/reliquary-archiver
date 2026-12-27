@@ -84,12 +84,17 @@ pub enum Command {
     FindCachedKey,
     /// An authkey from a link the user pasted
     UseLink(String),
-    /// Import a Star Rail Station backup into the account, from the named profile or the one that fits
-    ImportSrs { path: PathBuf, uid: u32, profile: Option<String> },
+    /// Import a Star Rail Station backup into the account, from the named profile or the one that
+    /// fits. The backup's bytes, as the file holds them
+    ImportSrs {
+        content: Vec<u8>,
+        uid: u32,
+        profile: Option<String>,
+    },
     /// Write the account's whole history to a CSV file
     ExportCsv { path: PathBuf, uid: u32 },
-    /// Import the pulls in a CSV file into the account
-    ImportCsv { path: PathBuf, uid: u32 },
+    /// Import the pulls in a CSV file into the account. The file's bytes, as it holds them
+    ImportCsv { content: Vec<u8>, uid: u32 },
     /// Report the account
     Show(u32),
     /// Pin a correction to the pull in row `anchor` of the account's `pool` ([`super::stats::POOL_START`]
@@ -125,7 +130,6 @@ pub enum Update {
     Imported(u32),
     /// The backup has several profiles and none clearly is the account
     ChooseProfile {
-        path: PathBuf,
         uid: u32,
         profiles: Vec<ProfileChoice>,
     },
@@ -579,13 +583,13 @@ impl Worker {
                 Some(key) => self.adopt_key(key, KeyOrigin::Link).await,
                 None => self.notice(Notice::NotAHistoryLink),
             },
-            Command::ImportSrs { path, uid, profile } => self.import_srs(path, uid, profile).await,
+            Command::ImportSrs { content, uid, profile } => self.import_srs(content, uid, profile).await,
             Command::ExportCsv { path, uid } => {
                 if let Some(notice) = self.export_csv(path, uid).await {
                     self.notice(notice);
                 }
             }
-            Command::ImportCsv { path, uid } => self.import_csv(path, uid).await,
+            Command::ImportCsv { content, uid } => self.import_csv(content, uid).await,
             Command::Show(uid) => self.show(uid).await,
             Command::Correct {
                 uid,
@@ -842,11 +846,11 @@ impl Worker {
         self.full_pending.remove(&uid);
     }
 
-    pub async fn import_srs(&mut self, path: PathBuf, uid: u32, profile: Option<String>) {
+    pub async fn import_srs(&mut self, content: Vec<u8>, uid: u32, profile: Option<String>) {
         self.busy(Some(Progress::ReadingBackup));
-        let profiles = {
-            let path = path.clone();
-            blocking(move || srs::read(&path)).await
+        let profiles = match String::from_utf8(content) {
+            Ok(text) => blocking(move || srs::parse(&text)).await,
+            Err(error) => Err(BackupError::File(std::io::Error::new(std::io::ErrorKind::InvalidData, error))),
         };
         self.busy(None);
         let profiles = match profiles {
@@ -855,7 +859,7 @@ impl Worker {
             Err(BackupError::NotABackup) => return self.notice(Notice::NotABackup),
             Err(BackupError::File(e)) => {
                 return self.notice(Notice::Unreadable {
-                    path,
+                    path: None,
                     error: e.to_string(),
                 });
             }
@@ -882,7 +886,7 @@ impl Worker {
                     fits: p.fits(uid),
                 })
                 .collect();
-            (self.report)(Update::ChooseProfile { path, uid, profiles });
+            (self.report)(Update::ChooseProfile { uid, profiles });
             return;
         };
         if !chosen.fits(uid) {
@@ -958,16 +962,12 @@ impl Worker {
         }
     }
 
-    pub async fn import_csv(&mut self, path: PathBuf, uid: u32) {
-        let text = {
-            let path = path.clone();
-            blocking(move || std::fs::read_to_string(path)).await
-        };
-        let text = match text {
+    pub async fn import_csv(&mut self, content: Vec<u8>, uid: u32) {
+        let text = match String::from_utf8(content) {
             Ok(text) => text,
             Err(e) => {
                 return self.notice(Notice::Unreadable {
-                    path,
+                    path: None,
                     error: e.to_string(),
                 });
             }
@@ -2436,18 +2436,18 @@ mod tests {
 
         let mut into = worker(&notices);
         into.handle(Command::ImportCsv {
-            path: path.clone(),
+            content: std::fs::read(&path).unwrap(),
             uid: UID,
         })
         .await;
         into.handle(Command::ImportCsv {
-            path: path.clone(),
+            content: std::fs::read(&path).unwrap(),
             uid: UID,
         })
         .await;
         // Another account's warps are turned away
         into.handle(Command::ImportCsv {
-            path: path.clone(),
+            content: std::fs::read(&path).unwrap(),
             uid: UID + 1,
         })
         .await;
@@ -2527,7 +2527,7 @@ mod tests {
             broadcast::channel(EVENTS_KEPT).0,
         );
         into.handle(Command::ImportCsv {
-            path: path.clone(),
+            content: std::fs::read(&path).unwrap(),
             uid: UID,
         })
         .await;
