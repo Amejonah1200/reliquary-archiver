@@ -280,6 +280,7 @@ impl OptimizerExporter {
             relics: self.relics.values().cloned().collect(),
             characters: self.characters.values().cloned().collect(),
             recon_relics: self.recon_relics.clone(),
+            trailblazer_id: None,
         };
 
         Some(export)
