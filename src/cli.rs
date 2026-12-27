@@ -18,11 +18,18 @@ use crate::Args;
 use crate::accounts::MultiAccountManager;
 use crate::capture::{Replay, SourceSpec, Tap};
 use crate::session::{CaptureSession, SessionEvent};
+use crate::shutdown::Shutdown;
 #[cfg(feature = "warps")]
 use crate::warps::service::{Command as WarpCommand, WarpService};
 
-pub async fn run(args: Args, source: SourceSpec) {
-    match capture(&args, &source).await {
+/// How long the warp service gets to finish the commands it was sent once listening has stopped.
+/// A sync it was asked to do keeps fetching banners after the capture's last packet, and the export
+/// the capture produced shouldn't wait on that.
+#[cfg(feature = "warps")]
+const WARP_FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub async fn run(args: Args, source: SourceSpec, shutdown: Shutdown) {
+    match capture(&args, &source, &shutdown).await {
         Some(export) if !args.no_export => write_output(args.output, &export),
         // --no-export: the capture ran, its export is not written
         Some(_) => info!("--no-export given, skipped writing output"),
@@ -58,7 +65,7 @@ impl TryFrom<&Args> for SourceSpec {
 }
 
 #[instrument(skip_all)]
-async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
+async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Option<Export> {
     let manager = Arc::new(Mutex::new(MultiAccountManager::new()));
 
     // Recorded captures are read from start to end, streaming only makes sense for live traffic
@@ -110,6 +117,7 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
 
     pin!(
         let timeout_future = maybe_timeout(timeout).fuse();
+        let stopped = shutdown.wait().fuse();
     );
 
     // Warps are kept from live traffic only: a recording's pulls would be kept as made now
@@ -142,6 +150,12 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
             },
 
             _ = timeout_future => break 'recv,
+
+            // Whatever has been read by now is what gets exported, and the warp database is flushed
+            signal = stopped => {
+                info!(signal = %signal, "asked to stop, listening ended");
+                break 'recv;
+            },
         };
 
         for event in session.handle_packet(packet).await {
@@ -188,7 +202,16 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
     // What the capture saw last, a pull or an authkey and the sync it starts, is kept before exiting
     #[cfg(feature = "warps")]
     if let Some(warps) = &warps {
-        warps.finish().await;
+        tracing::debug!("waiting for the warp service to finish the commands it was sent");
+        match tokio::time::timeout(WARP_FINISH_TIMEOUT, warps.finish()).await {
+            Ok(()) => tracing::debug!("the warp service finished"),
+            // A sync can still be fetching banners after the last packet. The export waits only so
+            // long, so what the database kept by then is written; the rest is whatever runs next
+            Err(_) => warn!(
+                seconds = WARP_FINISH_TIMEOUT.as_secs(),
+                "the warp service was still working when its time ran out, what it hadn't kept yet is left for the next run"
+            ),
+        }
     }
 
     session.export().await
