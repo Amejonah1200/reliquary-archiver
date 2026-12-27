@@ -24,7 +24,10 @@ use tracing::instrument;
 #[cfg(all(windows, feature = "pktmon"))]
 pub mod pktmon;
 
-#[cfg(feature = "pcap")]
+#[cfg(feature = "pcap-parser")]
+pub mod pcap_file;
+
+#[cfg(any(feature = "pcap", feature = "pcap-parser"))]
 pub mod pipe;
 
 #[cfg(feature = "pcap")]
@@ -96,6 +99,9 @@ pub enum Tap {
     /// pipe too), so it's only reopened when it ends if it's a named pipe a new writer can connect to
     #[cfg(feature = "pcap")]
     PcapPipe(PathBuf),
+    /// Read pcap data as it's written to a pipe or fifo, without libpcap
+    #[cfg(feature = "pcap-parser")]
+    PcaparsePipe(PathBuf),
 }
 
 /// A recorded capture, read once from start to end
@@ -107,6 +113,9 @@ pub enum Replay {
     /// A recorded .etl file
     #[cfg(feature = "pktmon")]
     Etl(PathBuf),
+    /// A recorded .pcap or .pcapng file, read without libpcap
+    #[cfg(feature = "pcap-parser")]
+    Pcaparse(PathBuf),
 }
 
 /// Describes where packets should be read from
@@ -177,7 +186,7 @@ enum TapEvent {
 impl Tap {
     /// Every way to capture from the network devices that's built in and can run
     pub fn available() -> Vec<Self> {
-        let built_in = [
+        let built_in: Vec<Tap> = vec![
             #[cfg(feature = "pcap")]
             Tap::Pcap,
             #[cfg(feature = "pktmon")]
@@ -202,6 +211,8 @@ impl Tap {
             Tap::Pcap | Tap::PcapPipe(_) => true,
             #[cfg(feature = "pktmon")]
             Tap::Pktmon => crate::elevation::is_admin(),
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(_) => true,
         }
     }
 
@@ -214,6 +225,8 @@ impl Tap {
             Tap::Pktmon => "pktmon",
             #[cfg(feature = "pcap")]
             Tap::PcapPipe(_) => "the pipe",
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(_) => "the pcaparse pipe",
         }
     }
 
@@ -274,6 +287,8 @@ impl Tap {
             // Opening a named pipe waits for the next writer, so there's no need to hold off
             #[cfg(feature = "pcap")]
             Tap::PcapPipe(path) => pipe::is_named_pipe(path).then_some(Duration::ZERO),
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(_) => None,
         }
     }
 
@@ -286,6 +301,8 @@ impl Tap {
             // libpcap reads a pipe as packets are written to it, and stdin for "-"
             #[cfg(feature = "pcap")]
             Tap::PcapPipe(path) => Box::new(pcap::PcapFileSource::new(path.clone())),
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(path) => Box::new(pcap_file::PcapFile::new(path.clone())),
         };
 
         source.open()
@@ -375,6 +392,8 @@ impl Replay {
             Replay::Pcap(path) => Box::new(pcap::PcapFileSource::new(path.clone())),
             #[cfg(feature = "pktmon")]
             Replay::Etl(path) => Box::new(pktmon::EtlFileSource::new(path.clone())),
+            #[cfg(feature = "pcap-parser")]
+            Replay::Pcaparse(path) => Box::new(pcap_file::PcapFile::new(path.clone())),
         };
 
         source.open()
