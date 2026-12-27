@@ -4,16 +4,21 @@
 //! live pull, a sync that gives live pulls their ids), and every change has to land whole: a
 //! crash halfway through a sync must not leave pulls counted twice. A transaction gives that,
 //! where a JSON file would be rewritten in full for every pull.
+//!
+//! The same file also keeps what an account's export says about it: the whole export the capture
+//! made, and what its login said, saved whenever the account changes. A saved account is known even
+//! after a restart, when the live capture no longer holds it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use jiff::{SignedDuration, Timestamp};
-use reliquary_archiver::export::fribbels;
+use reliquary_archiver::export::fribbels::{self, AccountInfo, Export, ExportState, GachaFunds};
 use reliquary_archiver::export::gacha::Banner;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::Serialize;
 
 use super::api::HistoryKey;
 use super::reconcile::{self, LiveRow};
@@ -25,7 +30,7 @@ pub fn default_path() -> Option<PathBuf> {
     crate::dirs::data_dir().map(|dir| dir.join("warps.sqlite3"))
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = r#"
 CREATE TABLE pulls (
@@ -99,12 +104,54 @@ CREATE TABLE corrections (
 );
 "#;
 
+/// What version 3 adds: each account's export — its whole state as the optimizer's JSON, and what
+/// its login says about who plays it. `accounts` gains columns so what an export says is queryable
+/// without reading the whole JSON back
+const EXPORTS: &str = r#"
+CREATE TABLE exports (
+    uid     INTEGER PRIMARY KEY,
+    -- The whole export, as the optimizer's JSON
+    export  TEXT NOT NULL,
+    -- Unix seconds
+    updated INTEGER NOT NULL
+);
+ALTER TABLE accounts ADD COLUMN nickname      TEXT;
+ALTER TABLE accounts ADD COLUMN level         INTEGER;
+ALTER TABLE accounts ADD COLUMN world_level   INTEGER;
+ALTER TABLE accounts ADD COLUMN trailblazer   TEXT;
+ALTER TABLE accounts ADD COLUMN stellar_jade  INTEGER;
+ALTER TABLE accounts ADD COLUMN oneric_shard  INTEGER;
+-- Credits, which the export keeps among the materials but which are the account's money
+ALTER TABLE accounts ADD COLUMN credit        INTEGER;
+ALTER TABLE accounts ADD COLUMN relics        INTEGER;
+ALTER TABLE accounts ADD COLUMN light_cones   INTEGER;
+ALTER TABLE accounts ADD COLUMN characters    INTEGER;
+ALTER TABLE accounts ADD COLUMN materials     INTEGER;
+-- When the account's export was last saved
+ALTER TABLE accounts ADD COLUMN last_export   INTEGER;
+"#;
+
+/// What version 4 adds: the Trailblazer's character id — 8000 and up, one per path and gender —
+/// which clients resolve from their game data. The export's `metadata.trailblazer` stays the name;
+/// the id is its own column, filled in on the account's next capture
+const TRAILBLAZER_ID: &str = r#"
+ALTER TABLE accounts ADD COLUMN trailblazer_id INTEGER;
+"#;
+
+/// What version 5 adds: when the game refused the account's key, if it did. A key the game has
+/// refused stops working, but it stays in the database — the status keeps showing it, marked —
+/// until a new one replaces it
+const REFUSED_AT: &str = r#"
+ALTER TABLE authkeys ADD COLUMN refused_at INTEGER;
+"#;
+
 /// How far apart in time the same live request can be seen twice. A counter that comes again
 /// further apart than this is the counter starting over, not the same request
 const SAME_REQUEST_WITHIN: SignedDuration = SignedDuration::from_hours(24);
 
 /// Where an authkey came from
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum KeyOrigin {
     /// The capture saw the game ask for it
     Capture,
@@ -138,12 +185,14 @@ impl FromStr for KeyOrigin {
     }
 }
 
-/// An authkey and where it came from
+/// An authkey, where it came from, and when the game refused it, if it did
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredKey {
     pub key: HistoryKey,
     pub origin: KeyOrigin,
     pub obtained_at: Timestamp,
+    /// When the game refused the key — expired or rejected — or `None` while it hasn't
+    pub refused_at: Option<Timestamp>,
 }
 
 /// What syncing knows about an account
@@ -153,13 +202,59 @@ pub struct AccountState {
     pub last_sync: Option<Timestamp>,
 }
 
+/// What the database holds of an account: who plays it, how many pulls of the warp types this
+/// version knows it has, when the newest was made, and when anything else was received of it — a
+/// sync, a saved export, a key
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldAccount {
+    pub uid: u32,
+    /// Who plays it, as its last login says; null until a login has been seen
+    pub nickname: Option<String>,
+    pub level: Option<u32>,
+    pub world_level: Option<u32>,
+    /// The path it plays, as its last export says
+    pub trailblazer: Option<String>,
+    /// The Trailblazer's character id — 8000 and up — filled in on the account's next capture;
+    /// null until one has said it
+    pub trailblazer_id: Option<u32>,
+    pub pulls: usize,
+    pub newest_pull: Option<Timestamp>,
+    pub last_sync: Option<Timestamp>,
+    pub last_export: Option<Timestamp>,
+    pub key_obtained_at: Option<Timestamp>,
+}
+
+impl HeldAccount {
+    /// The newest time anything was received of the account — a pull, a sync, a saved export, a
+    /// key — when anything records one
+    pub fn last_seen(&self) -> Option<Timestamp> {
+        [self.newest_pull, self.last_sync, self.last_export, self.key_obtained_at]
+            .into_iter()
+            .flatten()
+            .max()
+    }
+}
+
+/// A banner as the database knows it: what it features, what it gives on a lost 50/50, and when
+/// it ran. `begin` is `None` for a banner pieced together from outcomes alone
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredBanner {
+    pub gacha_id: u32,
+    pub rate_up: Vec<u32>,
+    pub off: Vec<u32>,
+    pub begin: Option<Timestamp>,
+    pub end: Option<Timestamp>,
+}
+
 /// What a merge did
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Merged {
     /// Pulls that weren't known at all
     pub added: usize,
     /// Live pulls that got their ids
     pub confirmed: usize,
+    /// The confirmed pulls, as the history has them: the records the merge rewrote
+    pub confirmed_pulls: Vec<Pull>,
 }
 
 pub struct Store {
@@ -187,11 +282,25 @@ impl Store {
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => {
-                conn.execute_batch(&format!("BEGIN; {SCHEMA} {CORRECTIONS} COMMIT;"))?;
+                conn.execute_batch(&format!(
+                    "BEGIN; {SCHEMA} {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"
+                ))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             1 => {
-                conn.execute_batch(&format!("BEGIN; {CORRECTIONS} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"))?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            2 => {
+                conn.execute_batch(&format!("BEGIN; {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"))?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            3 => {
+                conn.execute_batch(&format!("BEGIN; {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"))?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            4 => {
+                conn.execute_batch(&format!("BEGIN; {REFUSED_AT} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
@@ -216,9 +325,61 @@ impl Store {
         statement.query_map([], |row| row.get(0))?.collect()
     }
 
+    /// Every account the database holds anything of — pulls, a login or an export, a key — with
+    /// what it holds of each. Pulls from a warp type this version doesn't know are left out, as
+    /// [`Store::pulls`] leaves them out
+    pub fn held_accounts(&self) -> rusqlite::Result<Vec<HeldAccount>> {
+        let known: Vec<i64> = Pool::ALL.iter().map(|pool| pool.gacha_type() as i64).collect();
+        let placeholders = vec!["?"; known.len()].join(", ");
+        let mut statement = self.conn.prepare(&format!(
+            "WITH uids AS (SELECT uid FROM pulls UNION SELECT uid FROM accounts UNION SELECT uid FROM authkeys)
+             SELECT u.uid,
+                    a.nickname,
+                    a.level,
+                    a.world_level,
+                    a.trailblazer,
+                    (SELECT COUNT(*) FROM pulls WHERE uid = u.uid AND pool IN ({placeholders})) AS pulls,
+                    (SELECT MAX(time) FROM pulls WHERE uid = u.uid AND pool IN ({placeholders})) AS newest_pull,
+                    a.last_sync,
+                    a.last_export,
+                    k.obtained_at,
+                    a.trailblazer_id
+             FROM uids AS u
+             LEFT JOIN accounts AS a ON a.uid = u.uid
+             LEFT JOIN authkeys AS k ON k.uid = u.uid"
+        ))?;
+        // The warp types the two subqueries each narrow by
+        let mut args = known.clone();
+        args.extend_from_slice(&known);
+        statement
+            .query_map(rusqlite::params_from_iter(args), |row| {
+                Ok(HeldAccount {
+                    uid: row.get(0)?,
+                    nickname: row.get(1)?,
+                    level: row.get(2)?,
+                    world_level: row.get(3)?,
+                    trailblazer: row.get(4)?,
+                    pulls: row.get::<_, i64>(5)? as usize,
+                    newest_pull: row.get::<_, Option<i64>>(6)?.map(from_second),
+                    last_sync: row.get::<_, Option<i64>>(7)?.map(from_second),
+                    last_export: row.get::<_, Option<i64>>(8)?.map(from_second),
+                    key_obtained_at: row.get::<_, Option<i64>>(9)?.map(from_second),
+                    trailblazer_id: row.get(10)?,
+                })
+            })?
+            .collect()
+    }
+
     /// The account's pulls. A pull from a warp type this version doesn't know is left out
     pub fn pulls(&self, uid: u32) -> rusqlite::Result<Vec<Pull>> {
         load_pulls(&self.conn, uid)
+    }
+
+    /// How many pulls the account's history holds, whether or not their ids arrived yet
+    pub fn pull_count(&self, uid: u32) -> rusqlite::Result<usize> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM pulls WHERE uid = ?1", [uid], |row| row.get::<_, i64>(0))
+            .map(|count| count as usize)
     }
 
     /// Ids the game's history already gave, so a sync can stop where it reaches them
@@ -363,7 +524,9 @@ impl Store {
             }
         }
 
-        merged.confirmed = confirm_live(&tx, uid, &mut fresh, from)?;
+        let confirmed = confirm_live(&tx, uid, &mut fresh, from)?;
+        merged.confirmed = confirmed.len();
+        merged.confirmed_pulls = confirmed;
 
         for pull in fresh.iter().filter(|p| p.id.is_some()) {
             merged.added += tx.execute(
@@ -408,7 +571,7 @@ impl Store {
     pub fn authkey(&self, uid: u32) -> rusqlite::Result<Option<StoredKey>> {
         self.conn
             .query_row(
-                "SELECT authkey, game_biz, origin, obtained_at FROM authkeys WHERE uid = ?1",
+                "SELECT authkey, game_biz, origin, obtained_at, refused_at FROM authkeys WHERE uid = ?1",
                 [uid],
                 |row| {
                     Ok(StoredKey {
@@ -418,13 +581,24 @@ impl Store {
                             .parse()
                             .map_err(|e: String| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, e.into()))?,
                         obtained_at: from_second(row.get(3)?),
+                        refused_at: row.get::<_, Option<i64>>(4)?.map(from_second),
                     })
                 },
             )
             .optional()
     }
 
-    /// Forgets the account's key once it's no use, rather than keep a secret on disk for nothing
+    /// Marks the account's key refused at `at`: the game said no — expired or rejected — and the
+    /// key stops working, but it stays here, marked, until a new one replaces it
+    pub fn refuse_authkey(&self, uid: u32, at: Timestamp) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE authkeys SET refused_at = ?2 WHERE uid = ?1", params![uid, at.as_second()])?;
+        Ok(())
+    }
+
+    /// Drops the account's authkey row: the key is another account's, and never was this account's,
+    /// so removing the mis-attributed row is cleanup. A key this account's game refused stays,
+    /// marked, for the status to keep showing
     pub fn delete_authkey(&self, uid: u32) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM authkeys WHERE uid = ?1", [uid])?;
         Ok(())
@@ -604,6 +778,107 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps what an account's login says: who plays it and how far they've reached. It makes the
+    /// account known even before any warp of it is kept
+    pub fn set_account_info(&self, uid: u32, info: &AccountInfo) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO accounts (uid, nickname, level, world_level) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (uid) DO UPDATE SET nickname = ?2, level = ?3, world_level = ?4",
+            params![uid, info.nickname, info.level, info.world_level],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps the account's Trailblazer character id, which the capture has said and clients
+    /// resolve from their game data. It's its own column, apart from the export's Trailblazer
+    /// name, and only ever written when a capture has said the id
+    pub fn set_trailblazer_id(&self, uid: u32, trailblazer_id: u32) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO accounts (uid, trailblazer_id) VALUES (?1, ?2)
+             ON CONFLICT (uid) DO UPDATE SET trailblazer_id = ?2",
+            params![uid, trailblazer_id],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps the account's whole export, and what it says about the account. The JSON and the
+    /// columns it gives land together, so a partial save never leaves the two disagreeing
+    pub fn save_export(&mut self, uid: u32, export: &Export, at: Timestamp) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        let json = serde_json::to_string(export).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        tx.execute(
+            "INSERT INTO exports (uid, export, updated) VALUES (?1, ?2, ?3)
+             ON CONFLICT (uid) DO UPDATE SET export = ?2, updated = ?3",
+            params![uid, json, at.as_second()],
+        )?;
+        tx.execute(
+            "INSERT INTO accounts (uid, trailblazer, stellar_jade, oneric_shard, credit, relics, light_cones, characters, materials, last_export)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (uid) DO UPDATE SET trailblazer = ?2, stellar_jade = ?3, oneric_shard = ?4,
+                                            credit = ?5, relics = ?6, light_cones = ?7, characters = ?8,
+                                            materials = ?9, last_export = ?10",
+            params![
+                uid,
+                export.metadata.trailblazer,
+                export.gacha.stellar_jade,
+                export.gacha.oneric_shards,
+                export.materials.iter().find(|material| material.is_credit()).map(|material| material.count),
+                export.relics.len() as i64,
+                export.light_cones.len() as i64,
+                export.characters.len() as i64,
+                export.materials.len() as i64,
+                at.as_second(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Notes the account's gacha currency as it now stands, so a balance that moves after the export
+    /// was saved is kept without rewriting it
+    pub fn set_currency(&self, uid: u32, funds: GachaFunds, at: Timestamp) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO accounts (uid, stellar_jade, oneric_shard, last_export) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (uid) DO UPDATE SET stellar_jade = ?2, oneric_shard = ?3, last_export = ?4",
+            params![uid, funds.stellar_jade, funds.oneric_shards, at.as_second()],
+        )?;
+        Ok(())
+    }
+
+    /// The account's saved export, as the optimizer's JSON. None until an export of it has been kept
+    pub fn export_json(&self, uid: u32) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row("SELECT export FROM exports WHERE uid = ?1", [uid], |row| row.get(0))
+            .optional()
+    }
+
+    /// Every account whose login or saved export has been kept, newest export first. What a previous
+    /// run left of an account is read back when this one starts, so an account stands where it last
+    /// stood before its login arrives
+    pub fn export_states(&self) -> rusqlite::Result<Vec<(u32, ExportState)>> {
+        let mut rows = self.conn.prepare(
+            "SELECT uid, nickname, level, world_level, trailblazer, stellar_jade, oneric_shard, credit,
+                    relics, light_cones, characters, materials, last_export
+             FROM accounts WHERE nickname IS NOT NULL OR last_export IS NOT NULL ORDER BY last_export DESC",
+        )?;
+        Ok(rows
+            .query_map([], |row| Ok((row.get::<_, u32>(0)?, export_state_from(row, 1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// What an account's login and saved export say about it, or nothing when neither has been kept
+    pub fn export_state(&self, uid: u32) -> rusqlite::Result<Option<ExportState>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT nickname, level, world_level, trailblazer, stellar_jade, oneric_shard, credit,
+                        relics, light_cones, characters, materials, last_export FROM accounts WHERE uid = ?1",
+                [uid],
+                |row| export_state_from(row, 0),
+            )
+            .optional()?)
+    }
+
     /// Keeps what banners feature. A banner's list from the game replaces one pieced together
     pub fn save_banners(&mut self, banners: &[Banner]) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
@@ -681,6 +956,32 @@ impl Store {
                     rate_up: serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default(),
                     begin: from_second(row.get(2)?),
                     end: Some(row.get::<_, i64>(3)?).filter(|&end| end != 0).map(from_second),
+                })
+            })?
+            .collect()
+    }
+
+    /// Every banner the database knows, begun or not, by gacha id
+    pub fn banners(&self) -> rusqlite::Result<Vec<StoredBanner>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT gacha_id, rate_up, off, begin, end FROM banners ORDER BY gacha_id")?;
+        statement
+            .query_map([], |row| {
+                let list = |column: usize| -> rusqlite::Result<Vec<u32>> {
+                    let text: String = row.get(column)?;
+                    Ok(serde_json::from_str(&text).unwrap_or_default())
+                };
+                Ok(StoredBanner {
+                    gacha_id: row.get(0)?,
+                    rate_up: list(1)?,
+                    off: list(2)?,
+                    begin: row.get::<_, Option<i64>>(3)?.map(from_second),
+                    // 0, or nothing at all, for a banner that doesn't end
+                    end: match row.get::<_, Option<i64>>(4)? {
+                        Some(end) if end != 0 => Some(from_second(end)),
+                        _ => None,
+                    },
                 })
             })?
             .collect()
@@ -767,11 +1068,36 @@ fn number_batches(tx: &Transaction, uid: u32) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// What an `accounts` row says about its export, `first` being the column the first of its export
+/// columns sits at
+fn export_state_from(row: &Row, first: usize) -> rusqlite::Result<ExportState> {
+    Ok(ExportState {
+        nickname: row.get(first)?,
+        level: row.get(first + 1)?,
+        world_level: row.get(first + 2)?,
+        trailblazer: row.get(first + 3)?,
+        // Funds are only known once both balances have arrived
+        funds: match (row.get::<_, Option<u32>>(first + 4)?, row.get::<_, Option<u32>>(first + 5)?) {
+            (Some(stellar_jade), Some(oneric_shards)) => Some(GachaFunds {
+                stellar_jade,
+                oneric_shards,
+            }),
+            _ => None,
+        },
+        credit: row.get(first + 6)?,
+        relics: row.get::<_, Option<i64>>(first + 7)?.map(|num| num as usize),
+        light_cones: row.get::<_, Option<i64>>(first + 8)?.map(|num| num as usize),
+        characters: row.get::<_, Option<i64>>(first + 9)?.map(|num| num as usize),
+        materials: row.get::<_, Option<i64>>(first + 10)?.map(|num| num as usize),
+        last_export: row.get::<_, Option<i64>>(first + 11)?.map(from_second),
+    })
+}
+
 /// Gives live pulls that `fresh` history pulls turn out to be their ids, and takes those pulls
-/// out of `fresh`. Returns how many live pulls were confirmed
-fn confirm_live(tx: &Transaction, uid: u32, fresh: &mut Vec<Pull>, from: Sources) -> rusqlite::Result<usize> {
+/// out of `fresh`. Returns the confirmed pulls, as the history has them
+fn confirm_live(tx: &Transaction, uid: u32, fresh: &mut Vec<Pull>, from: Sources) -> rusqlite::Result<Vec<Pull>> {
     if fresh.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     // Live pulls without an id, in the order they were made: by counter, those without one last
     let mut statement = tx.prepare(
@@ -793,12 +1119,14 @@ fn confirm_live(tx: &Transaction, uid: u32, fresh: &mut Vec<Pull>, from: Sources
 
     let pairs = reconcile::confirm(&live, fresh);
     let mut used = HashSet::new();
+    let mut confirmed = Vec::with_capacity(pairs.len());
     for &(l, h) in &pairs {
         let pull = &fresh[h];
         tx.execute(
             "UPDATE pulls SET id = ?2, time = ?3, rarity = ?4, sources = sources | ?5 WHERE rowid = ?1",
             params![live[l].rowid, pull.id, pull.time.as_second(), pull.rarity, from.bits()],
         )?;
+        confirmed.push(pull.clone());
         used.insert(h);
     }
     let mut index = 0;
@@ -807,7 +1135,7 @@ fn confirm_live(tx: &Transaction, uid: u32, fresh: &mut Vec<Pull>, from: Sources
         index += 1;
         keep
     });
-    Ok(pairs.len())
+    Ok(confirmed)
 }
 
 #[cfg(test)]
@@ -940,7 +1268,11 @@ mod tests {
                 Sources::API,
             )
             .unwrap();
-        assert_eq!(merged, Merged { added: 1, confirmed: 2 });
+        assert_eq!((merged.added, merged.confirmed), (1, 2));
+        // The confirmed pulls come back as the history has them, so the merge can tell of them
+        let mut ids: Vec<i64> = merged.confirmed_pulls.iter().filter_map(|pull| pull.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1777245000000200086, 1777245000000300086]);
         assert_eq!(store.unconfirmed(UID).unwrap(), 0);
 
         let pulls = store.pulls(UID).unwrap();
@@ -1150,6 +1482,31 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_key_stays_marked_until_a_new_one_replaces_it() {
+        // A database from version 4 — the version before refused_at — migrates forward to it
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(&format!("{SCHEMA} {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID}"))
+            .unwrap();
+        old.pragma_update(None, "user_version", 4).unwrap();
+        let store = Store::setup(old).unwrap();
+
+        let key = HistoryKey::for_account(UID, "secret".into());
+        store.set_authkey(UID, &key, KeyOrigin::Capture, from_second(100)).unwrap();
+        assert_eq!(store.authkey(UID).unwrap().unwrap().refused_at, None);
+
+        // The game refuses it: the key stays, marked, and a new one replaces it unmarked
+        store.refuse_authkey(UID, from_second(200)).unwrap();
+        let refused = store.authkey(UID).unwrap().unwrap();
+        assert_eq!(
+            (refused.key, refused.origin, refused.refused_at),
+            (key.clone(), KeyOrigin::Capture, Some(from_second(200)))
+        );
+        store.set_authkey(UID, &key, KeyOrigin::Link, from_second(300)).unwrap();
+        let replaced = store.authkey(UID).unwrap().unwrap();
+        assert_eq!((replaced.origin, replaced.refused_at), (KeyOrigin::Link, None));
+    }
+
+    #[test]
     fn a_request_without_a_counter_is_kept_once() {
         let mut store = Store::open_in_memory().unwrap();
         let request = fribbels::Pull {
@@ -1175,6 +1532,101 @@ mod tests {
         let pools: Vec<Pool> = store.pulls(UID).unwrap().iter().map(|p| p.pool).collect();
         assert_eq!(pools, [Pool::Standard]);
         assert!(store.unconfirmed_pools(UID).unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_held_of_each_account_is_counted() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .merge_history(
+                UID,
+                &[history(100086, 1001, 20000, 1000), history(100186, 1001, 20001, 2000)],
+                Sources::API,
+            )
+            .unwrap();
+        // A pull from a warp type this version doesn't know is left out of the count
+        store
+            .conn
+            .execute(
+                "INSERT INTO pulls (uid, pool, gacha_id, item_id, rarity, time, sources) VALUES (?1, 99, 9001, 20000, 3, 3000, ?2)",
+                params![UID, Sources::LIVE.bits()],
+            )
+            .unwrap();
+        // A key alone makes an account known, without any pull of it
+        let other = UID + 1;
+        store
+            .set_authkey(
+                other,
+                &HistoryKey::for_account(other, "secret".into()),
+                KeyOrigin::Link,
+                from_second(500),
+            )
+            .unwrap();
+
+        let held = store.held_accounts().unwrap();
+        assert_eq!(held.len(), 2);
+        let mine = held.iter().find(|held| held.uid == UID).unwrap();
+        assert_eq!((mine.pulls, mine.newest_pull), (2, Some(from_second(2000))));
+        assert_eq!(mine.last_seen(), Some(from_second(2000)));
+        let theirs = held.iter().find(|held| held.uid == other).unwrap();
+        assert_eq!((theirs.pulls, theirs.newest_pull), (0, None));
+        assert_eq!(theirs.last_seen(), Some(from_second(500)));
+
+        // A sync and a saved export are received too, and count as seen when newer than the pulls
+        store.set_synced(UID, from_second(4000), None).unwrap();
+        store
+            .set_currency(
+                UID,
+                GachaFunds {
+                    stellar_jade: 1,
+                    oneric_shards: 1,
+                },
+                from_second(5000),
+            )
+            .unwrap();
+        let mine = store.held_accounts().unwrap().into_iter().find(|held| held.uid == UID).unwrap();
+        assert_eq!(mine.last_seen(), Some(from_second(5000)));
+    }
+
+    #[test]
+    fn pulls_are_counted_whether_or_not_their_ids_arrived() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert_eq!(store.pull_count(UID).unwrap(), 0);
+        store.record_live(UID, &live(1576, 2142, vec![20011], 1000)).unwrap();
+        assert_eq!(store.pull_count(UID).unwrap(), 1);
+        store
+            .merge_history(UID, &[history(1777245000000200086, 2142, 20011, 1001)], Sources::API)
+            .unwrap();
+        // The confirmed pull is still one pull
+        assert_eq!(store.pull_count(UID).unwrap(), 1);
+    }
+
+    #[test]
+    fn the_trailblazer_id_is_kept_in_the_accounts_own_column() {
+        let store = Store::open_in_memory().unwrap();
+        // A key alone makes the account known, without any trailblazer id of it
+        let uid = UID + 5;
+        store
+            .set_authkey(
+                uid,
+                &HistoryKey::for_account(uid, "secret".into()),
+                KeyOrigin::Link,
+                from_second(500),
+            )
+            .unwrap();
+        let held = store.held_accounts().unwrap().into_iter().find(|held| held.uid == uid).unwrap();
+        assert_eq!(held.trailblazer_id, None);
+
+        // A capture says the trailblazer's character id, and it's kept in the account's own column
+        store.set_trailblazer_id(uid, 8001).unwrap();
+        let held = store.held_accounts().unwrap().into_iter().find(|held| held.uid == uid).unwrap();
+        assert_eq!(held.trailblazer_id, Some(8001));
+
+        // A later capture replaces it, and the export's trailblazer name is left apart
+        store.set_trailblazer_id(uid, 8005).unwrap();
+        let held = store.held_accounts().unwrap().into_iter().find(|held| held.uid == uid).unwrap();
+        assert_eq!(held.trailblazer_id, Some(8005));
+        assert_eq!(held.trailblazer, None);
     }
 
     #[test]
@@ -1206,6 +1658,49 @@ mod tests {
     }
 
     #[test]
+    fn every_banner_comes_back_by_gacha_id_begun_or_not() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .save_banners(&[
+                Banner {
+                    gacha_id: 2142,
+                    begin: from_second(1),
+                    end: Some(from_second(2)),
+                    rate_up: vec![1506],
+                },
+                Banner {
+                    gacha_id: 1001,
+                    begin: from_second(3),
+                    end: None,
+                    rate_up: vec![],
+                },
+            ])
+            .unwrap();
+        // A banner pieced together from outcomes, with what a backup tells of it
+        let mut learned = RateUps::new();
+        learned.insert(2005, Featured {
+            items: HashSet::from([1006]),
+            not: HashSet::from([1003]),
+        });
+        store.add_rate_ups(&learned).unwrap();
+
+        let banners = store.banners().unwrap();
+        let ids: Vec<u32> = banners.iter().map(|banner| banner.gacha_id).collect();
+        assert_eq!(ids, [1001, 2005, 2142]);
+        let begun = banners.iter().find(|banner| banner.gacha_id == 2142).unwrap();
+        assert_eq!(begun.rate_up, vec![1506]);
+        assert_eq!((begun.begin, begun.end), (Some(from_second(1)), Some(from_second(2))));
+        // A banner that doesn't end has no end
+        let without_end = banners.iter().find(|banner| banner.gacha_id == 1001).unwrap();
+        assert_eq!((without_end.begin, without_end.end), (Some(from_second(3)), None));
+        // One pieced together from outcomes has no beginning, only what was told of it
+        let pieced = banners.iter().find(|banner| banner.gacha_id == 2005).unwrap();
+        assert_eq!((pieced.begin, pieced.end), (None, None));
+        assert_eq!(pieced.rate_up, vec![1006]);
+        assert_eq!(pieced.off, vec![1003]);
+    }
+
+    #[test]
     fn live_requests_without_a_counter_on_different_banners_in_one_second_stay_apart() {
         let mut store = Store::open_in_memory().unwrap();
         let unnumbered = |gacha_id, item| fribbels::Pull {
@@ -1224,6 +1719,130 @@ mod tests {
                 Sources::API,
             )
             .unwrap();
-        assert_eq!(merged, Merged { added: 0, confirmed: 2 });
+        assert_eq!((merged.added, merged.confirmed), (0, 2));
+        let mut ids: Vec<i64> = merged.confirmed_pulls.iter().filter_map(|pull| pull.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1777245000000100086, 1777245000000300086]);
+    }
+
+    #[test]
+    fn an_export_is_kept_with_what_it_says_about_the_account() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        // The login alone makes the account known, before any warp of it
+        store
+            .set_account_info(UID, &AccountInfo {
+                nickname: "Trailblazer".into(),
+                level: 60,
+                world_level: 6,
+            })
+            .unwrap();
+        assert_eq!(store.accounts().unwrap(), vec![UID]);
+        let after_login = store.export_state(UID).unwrap().unwrap();
+        assert_eq!(
+            (after_login.nickname.as_deref(), after_login.level, after_login.world_level),
+            (Some("Trailblazer"), Some(60), Some(6))
+        );
+        assert_eq!(after_login.funds, None);
+        assert_eq!(after_login.last_export, None);
+
+        let export = Export {
+            source: "reliquary_archiver",
+            build: "test",
+            version: 4,
+            metadata: fribbels::Metadata {
+                uid: Some(UID),
+                trailblazer: Some("Stelle"),
+            },
+            gacha: GachaFunds {
+                stellar_jade: 100,
+                oneric_shards: 5,
+            },
+            materials: vec![fribbels::Material {
+                id: 2,
+                name: "Credit".into(),
+                count: 50,
+                expire_time: None,
+            }],
+            light_cones: vec![fribbels::LightCone::default(), fribbels::LightCone::default()],
+            relics: vec![fribbels::Relic::default()],
+            characters: vec![fribbels::Character::default()],
+            recon_relics: Vec::new(),
+            trailblazer_id: None,
+        };
+        store.save_export(UID, &export, from_second(100)).unwrap();
+
+        let saved = store.export_state(UID).unwrap().unwrap();
+        assert_eq!(saved.trailblazer.as_deref(), Some("Stelle"));
+        assert_eq!(
+            saved.funds,
+            Some(GachaFunds {
+                stellar_jade: 100,
+                oneric_shards: 5
+            })
+        );
+        assert_eq!(
+            (saved.relics, saved.light_cones, saved.characters, saved.materials),
+            (Some(1), Some(2), Some(1), Some(1))
+        );
+        assert_eq!(saved.last_export, Some(from_second(100)));
+        // Credits are kept as currency even though the export puts them among its materials
+        assert_eq!(saved.credit, Some(50));
+        assert_eq!(store.export_json(UID).unwrap(), Some(serde_json::to_string(&export).unwrap()));
+
+        // Every account something was kept of comes back, newest export first, the login-known ones
+        // last since nothing of theirs was exported
+        store.save_export(UID + 1, &export, from_second(300)).unwrap();
+        store
+            .set_account_info(UID + 2, &AccountInfo {
+                nickname: "Another".into(),
+                level: 10,
+                world_level: 2,
+            })
+            .unwrap();
+        let kept: Vec<u32> = store.export_states().unwrap().into_iter().map(|(uid, _)| uid).collect();
+        assert_eq!(kept, vec![UID + 1, UID, UID + 2]);
+        assert_eq!(store.export_states().unwrap()[2].1.funds, None);
+
+        // Currency that moves after the export was saved updates the account without rewriting it
+        store
+            .set_currency(
+                UID,
+                GachaFunds {
+                    stellar_jade: 200,
+                    oneric_shards: 30,
+                },
+                from_second(200),
+            )
+            .unwrap();
+        let moved = store.export_state(UID).unwrap().unwrap();
+        assert_eq!(
+            moved.funds,
+            Some(GachaFunds {
+                stellar_jade: 200,
+                oneric_shards: 30
+            })
+        );
+        assert_eq!(moved.last_export, Some(from_second(200)));
+
+        // An account neither logged in nor exported has nothing kept
+        assert!(store.export_state(UID + 3).unwrap().is_none());
+        assert!(store.export_json(UID + 3).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_version_2_database_gains_the_export_tables() {
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(&format!("{SCHEMA} {CORRECTIONS}")).unwrap();
+        old.pragma_update(None, "user_version", 2).unwrap();
+        let store = Store::setup(old).unwrap();
+        store
+            .set_account_info(UID, &AccountInfo {
+                nickname: "a".into(),
+                level: 3,
+                world_level: 4,
+            })
+            .unwrap();
+        assert_eq!(store.export_state(UID).unwrap().unwrap().nickname.as_deref(), Some("a"));
     }
 }
