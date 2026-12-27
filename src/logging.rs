@@ -152,8 +152,11 @@ impl<'a, A: io::Write, B: io::Write> MakeWriter<'a> for DualWriter<A, B> {
 
 /// Sets up logging to the console and the log buffer, and to `log_path` as JSON.
 ///
+/// `json` makes the console print every line as JSON instead of plain text, while `log_path`
+/// writes the JSON logs to a file.
+///
 /// The console log is set up even when the log file can't be created, so the error can be logged.
-pub fn tracing_init(verbose: u8, log_path: Option<&Path>) -> io::Result<()> {
+pub fn tracing_init(verbose: u8, log_path: Option<&Path>, json: bool) -> io::Result<()> {
     tracing_log::LogTracer::init().unwrap();
 
     // RUST_LOG replaces the defaults entirely when it's set
@@ -171,10 +174,12 @@ pub fn tracing_init(verbose: u8, log_path: Option<&Path>) -> io::Result<()> {
         });
 
     let (filter, handle) = reload::Layer::new(console_filter(&directives));
+    // `--json` prints the console log lines as JSON objects instead of plain text
     let console_log = tracing_subscriber::fmt::layer()
         .with_ansi(false)
-        .with_writer(DualWriter::new(VecWriter, io::stdout()))
-        .with_filter(filter);
+        .with_writer(DualWriter::new(VecWriter, io::stdout()));
+    let console_log = if json { console_log.json().boxed() } else { console_log.boxed() };
+    let console_log = console_log.with_filter(filter);
 
     CONSOLE_FILTER.set(handle).ok();
 
