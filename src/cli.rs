@@ -98,7 +98,13 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         let captures = tokio::sync::broadcast::channel(100).0;
 
         info!("WebSocket server starting on port {}...", args.websocket_port);
-        let server = crate::websocket::start_websocket_server(args.websocket_port, manager.clone(), captures.clone(), selected_rx);
+        let server = crate::websocket::start_websocket_server(
+            args.websocket_port,
+            manager.clone(),
+            captures.clone(),
+            selected_rx,
+            args.cors_origins.clone(),
+        );
         if let Err(e) = server.await {
             error!("Could not start the WebSocket server on port {}: {}", args.websocket_port, e);
             return None;
