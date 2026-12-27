@@ -33,6 +33,9 @@ pub mod pipe;
 #[cfg(feature = "pcap")]
 pub mod pcap;
 
+#[cfg(feature = "tzsp")]
+pub mod tzsp;
+
 /// The UDP ports the game talks to its servers on
 const GAME_PORTS: (u16, u16) = (23301, 23302);
 
@@ -63,6 +66,16 @@ impl Error for CaptureError {
         match self {
             CaptureError::Device(e) | CaptureError::Filter(e) | CaptureError::Capture(e) => Some(e.as_ref()),
         }
+    }
+}
+
+// Only the tzsp listener turns socket-setup failures into device errors, so
+// the constructor rides with the feature that uses it
+#[cfg(feature = "tzsp")]
+impl CaptureError {
+    #[inline]
+    pub fn device<E: Error + Send + Sync + 'static>(err: E) -> CaptureError {
+        CaptureError::Device(BoxError::from(err))
     }
 }
 
@@ -102,6 +115,9 @@ pub enum Tap {
     /// Read pcap data as it's written to a pipe or fifo, without libpcap
     #[cfg(feature = "pcap-parser")]
     PcaparsePipe(PathBuf),
+    /// Listen for TZSP-encapsulated traffic mirrored from a port
+    #[cfg(feature = "tzsp")]
+    Tzsp { bind_address: String, port: u16 },
 }
 
 /// A recorded capture, read once from start to end
@@ -213,6 +229,8 @@ impl Tap {
             Tap::Pktmon => crate::elevation::is_admin(),
             #[cfg(feature = "pcap-parser")]
             Tap::PcaparsePipe(_) => true,
+            #[cfg(feature = "tzsp")]
+            Tap::Tzsp { .. } => true,
         }
     }
 
@@ -227,6 +245,8 @@ impl Tap {
             Tap::PcapPipe(_) => "the pipe",
             #[cfg(feature = "pcap-parser")]
             Tap::PcaparsePipe(_) => "the pcaparse pipe",
+            #[cfg(feature = "tzsp")]
+            Tap::Tzsp { .. } => "tzsp",
         }
     }
 
@@ -289,6 +309,10 @@ impl Tap {
             Tap::PcapPipe(path) => pipe::is_named_pipe(path).then_some(Duration::ZERO),
             #[cfg(feature = "pcap-parser")]
             Tap::PcaparsePipe(_) => None,
+            // A listener that ends has nothing to reopen for, but a socket that stops reading is
+            // worth binding again: the mirroring keeps sending whatever it mirrored
+            #[cfg(feature = "tzsp")]
+            Tap::Tzsp { .. } => Some(Duration::from_secs(1)),
         }
     }
 
@@ -303,6 +327,8 @@ impl Tap {
             Tap::PcapPipe(path) => Box::new(pcap::PcapFileSource::new(path.clone())),
             #[cfg(feature = "pcap-parser")]
             Tap::PcaparsePipe(path) => Box::new(pcap_file::PcapFile::new(path.clone())),
+            #[cfg(feature = "tzsp")]
+            Tap::Tzsp { bind_address, port } => Box::new(tzsp::TzspSocket::new(bind_address.clone(), *port)),
         };
 
         source.open()

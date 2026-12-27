@@ -70,6 +70,14 @@ impl TryFrom<&Args> for SourceSpec {
             return Ok(Replay::Pcaparse(path.clone()).into());
         }
 
+        #[cfg(feature = "tzsp")]
+        if let Some(tzsp_address) = &args.tzsp_address {
+            return Ok(SourceSpec::Taps(vec![Tap::Tzsp {
+                bind_address: tzsp_address.clone(),
+                port: args.tzsp_port,
+            }]));
+        }
+
         if cfg!(any(feature = "pcap", feature = "pktmon")) {
             Ok(SourceSpec::Taps(Tap::available()))
         } else {
