@@ -3,10 +3,9 @@
 use std::error::Error;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::lock::Mutex;
 use futures::{FutureExt, StreamExt, future, select};
 #[cfg(feature = "stream")]
 use reliquary_archiver::export::fribbels::CaptureEvent;
@@ -88,6 +87,17 @@ impl TryFrom<&Args> for SourceSpec {
 
 #[instrument(skip_all)]
 async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Option<Export> {
+    // Warps are kept from live traffic only: a recording's pulls would be kept as made now
+    // The service takes commands on a queue of its own, so handing it one needs no lock: only the
+    // queue's receiver decides when a command is read
+    #[cfg(feature = "warps")]
+    let warps = if source.is_tap() {
+        // The service logs what it does itself, its updates are for the window
+        WarpService::start(crate::warps::store::default_path(), |_| {}).await.map(Arc::new)
+    } else {
+        None
+    };
+
     let manager = Arc::new(Mutex::new(MultiAccountManager::new()));
 
     // Recorded captures are read from start to end, streaming only makes sense for live traffic
@@ -103,6 +113,8 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
             manager.clone(),
             captures.clone(),
             selected_rx,
+            #[cfg(feature = "warps")]
+            warps.clone(),
             args.cors_origins.clone(),
         );
         if let Err(e) = server.await {
@@ -147,15 +159,6 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         let timeout_future = maybe_timeout(timeout).fuse();
         let stopped = shutdown.wait().fuse();
     );
-
-    // Warps are kept from live traffic only: a recording's pulls would be kept as made now
-    #[cfg(feature = "warps")]
-    let warps = if source.is_tap() {
-        // The service logs what it does itself, its updates are for the window
-        WarpService::start(crate::warps::store::default_path(), |_| {}).await
-    } else {
-        None
-    };
 
     tracing::debug!(
         tap = source.is_tap(),

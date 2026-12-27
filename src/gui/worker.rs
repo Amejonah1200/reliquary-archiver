@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
 use futures::channel::mpsc;
-use futures::lock::Mutex;
 use futures::sink::SinkExt;
 use futures::{Stream, StreamExt, stream};
 use tracing::{error, info, instrument, warn};
 
-use crate::accounts::MultiAccountManager;
+use crate::accounts::SharedManager;
 use crate::capture::{CaptureError, Tap, open_taps};
 use crate::session::{CaptureSession, SessionEvent};
 
@@ -30,7 +29,7 @@ fn stream_channel<T>(size: usize, f: impl AsyncFnOnce(mpsc::Sender<T>)) -> impl 
 }
 
 #[instrument(skip_all)]
-pub fn archiver_worker(manager: Arc<Mutex<MultiAccountManager>>, taps: Vec<Tap>) -> impl Stream<Item = WorkerEvent> {
+pub fn archiver_worker(manager: SharedManager, taps: Vec<Tap>) -> impl Stream<Item = WorkerEvent> {
     stream_channel(100, |output: mpsc::Sender<WorkerEvent>| async move {
         let capture = tokio::spawn(tap_capture(manager, output, taps));
         // Without this a panic would end the capture silently while the window stays open
@@ -42,7 +41,7 @@ pub fn archiver_worker(manager: Arc<Mutex<MultiAccountManager>>, taps: Vec<Tap>)
 
 /// Captures from `taps` until the window stops listening on `output`
 #[instrument(skip_all)]
-async fn tap_capture(manager: Arc<Mutex<MultiAccountManager>>, mut output: mpsc::Sender<WorkerEvent>, taps: Vec<Tap>) {
+async fn tap_capture(manager: SharedManager, mut output: mpsc::Sender<WorkerEvent>, taps: Vec<Tap>) {
     // The GUI keeps capturing for as long as it runs, a single bad packet shouldn't cost it a network interface
     let mut session = CaptureSession::new(manager, false);
 

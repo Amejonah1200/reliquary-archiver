@@ -5,9 +5,8 @@
 //! result is handed back to the UI thread through the [`AppHandle`], so the window never waits.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use futures::lock::Mutex;
 use reliquary_archiver::export::fribbels::Export;
 use rune::{AppHandle, FileDialogOptions};
 use tokio::runtime::Handle;
@@ -16,7 +15,7 @@ use tracing::{error, info, warn};
 
 use super::settings::{Settings, SettingsFile};
 use super::state::{RegistryError, Ui};
-use crate::accounts::MultiAccountManager;
+use crate::accounts::{MultiAccountManager, SharedManager};
 use crate::capture::{Replay, Tap};
 use crate::i18n::{Intl, format_message};
 use crate::warps::service::{Command as WarpCommand, WarpService};
@@ -25,7 +24,7 @@ use crate::websocket::PortCommand;
 pub struct Services {
     rt: Handle,
     app: AppHandle<Ui>,
-    manager: Arc<Mutex<MultiAccountManager>>,
+    manager: SharedManager,
     selected_tx: watch::Sender<Option<u32>>,
     port_tx: watch::Sender<PortCommand>,
     settings_file: SettingsFile,
@@ -34,7 +33,7 @@ pub struct Services {
     /// The system tray icon
     pub(super) tray: Option<super::AppTray>,
     /// The warp database, once it has opened
-    warps: watch::Receiver<Option<WarpService>>,
+    warps: watch::Receiver<Option<Arc<WarpService>>>,
 }
 
 /// What [`Services::start`] starts from, besides the window
@@ -124,7 +123,8 @@ impl Services {
                 let warps = WarpService::start(crate::warps::store::default_path(), move |update| {
                     app.update(move |s, tx| s.warp_update(update, tx))
                 })
-                .await;
+                .await
+                .map(Arc::new);
                 let _ = warps_tx.send(warps);
             });
         }
@@ -139,6 +139,7 @@ impl Services {
             captures.clone(),
             port_rx,
             selected_rx,
+            warps_rx.clone(),
         ));
         if needs_admin {
             warn!("not capturing, administrator rights are needed");
@@ -198,7 +199,11 @@ impl Services {
     pub fn save_export(&self, uid: u32, path: PathBuf) {
         let (manager, app) = (self.manager.clone(), self.app.clone());
         self.rt.spawn(async move {
-            let export = manager.lock().await.account_exporter(uid).and_then(|exporter| exporter.export());
+            let export = manager
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .account_exporter(uid)
+                .and_then(|exporter| exporter.export());
             match export {
                 Some(export) => write_export(app, export, path).await,
                 None => app.update(|s, tx| {
