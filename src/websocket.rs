@@ -15,6 +15,7 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio::task::AbortHandle;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 
@@ -175,6 +176,10 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/ws", get(ws_handler))
         .layer(Extension(state.clone()))
         .layer(cors_layer(cors_origins))
+        // Compresses the answers for the clients whose `accept-encoding` accepts gzip or deflate,
+        // and leaves the rest alone — including the WebSocket handshake, which has no body to
+        // compress, and the answers too small or already compressed to be worth it
+        .layer(CompressionLayer::new())
         .into_make_service();
 
     let task = tokio::spawn(async move {
