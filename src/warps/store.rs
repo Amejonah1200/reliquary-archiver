@@ -1573,7 +1573,7 @@ mod tests {
         assert_eq!(theirs.last_seen(), Some(from_second(500)));
 
         // A sync and a saved export are received too, and count as seen when newer than the pulls
-        store.set_synced(UID, from_second(4000), None).unwrap();
+        store.set_synced(UID, from_second(4000)).unwrap();
         store
             .set_currency(
                 UID,

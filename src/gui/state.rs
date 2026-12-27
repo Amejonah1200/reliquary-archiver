@@ -1265,7 +1265,7 @@ impl Ui {
     }
 
     fn warp_command(&self, command: WarpCommand) -> Option<crate::warps::service::Job> {
-        Some(self.services.as_ref()?.warp_command(command))
+        self.services.as_ref()?.warp_command(command)
     }
 
     /// What a command is doing, `None` once it's done. Only the command the busy state is for
@@ -1277,10 +1277,13 @@ impl Ui {
         }
     }
 
-    /// Shows `what` as busy until the command it's for says it's done
+    /// Shows `what` as busy until the command it's for says it's done. A click while the database
+    /// is still opening does nothing, busy or not
     fn warp_command_busy(&mut self, command: WarpCommand, what: Progress) {
-        self.warps.busy = Some(what);
-        self.warps.busy_job = self.warp_command(command);
+        if let Some(job) = self.warp_command(command) {
+            self.warps.busy = Some(what);
+            self.warps.busy_job = Some(job);
+        }
     }
 
     /// Takes what the warp database reports

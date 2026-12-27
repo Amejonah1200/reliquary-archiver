@@ -150,14 +150,12 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
 
     // Warps are kept from live traffic only: a recording's pulls would be kept as made now
     #[cfg(feature = "warps")]
-    let warps = source.is_tap().then(|| {
-        WarpService::start(
-            &tokio::runtime::Handle::current(),
-            crate::warps::store::default_path(),
-            // The service logs what it does itself, its updates are for the window
-            |_| {},
-        )
-    });
+    let warps = if source.is_tap() {
+        // The service logs what it does itself, its updates are for the window
+        WarpService::start(crate::warps::store::default_path(), |_| {}).await
+    } else {
+        None
+    };
 
     tracing::debug!(
         tap = source.is_tap(),

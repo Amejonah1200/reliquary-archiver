@@ -326,8 +326,16 @@ async fn forward_worker(
     manager: Arc<Mutex<MultiAccountManager>>,
     taps: Vec<Tap>,
     captures: broadcast::Sender<Captured>,
-    warps: WarpService,
+    mut warps: watch::Receiver<Option<WarpService>>,
 ) {
+    // The warp database may still be opening: wait for it to be there, so no capture is sent into
+    // the void
+    let warps = loop {
+        let current = warps.borrow().clone();
+        if current.is_some() || warps.changed().await.is_err() {
+            break current;
+        }
+    };
     let mut events = pin!(worker::archiver_worker(manager.clone(), taps));
     // Every packet is reported, the window only needs to hear about the first one
     let mut traffic = false;
@@ -349,7 +357,9 @@ async fn forward_worker(
                 if matches!(captured.event, CaptureEvent::LoggedIn) {
                     app.update(move |s, _| s.account_logged_in(uid));
                 }
-                warps.send(WarpCommand::Capture(captured.clone()));
+                if let Some(warps) = &warps {
+                    warps.send(WarpCommand::Capture(captured.clone()));
+                }
                 captures.send(captured).ok();
                 refresh_inventory(&app, &manager, uid).await;
             }

@@ -33,8 +33,8 @@ pub struct Services {
     no_update: bool,
     /// The system tray icon
     pub(super) tray: Option<super::AppTray>,
-    /// The warp database
-    warps: WarpService,
+    /// The warp database, once it has opened
+    warps: watch::Receiver<Option<WarpService>>,
 }
 
 /// What [`Services::start`] starts from, besides the window
@@ -115,12 +115,19 @@ impl Services {
         } = start;
         let manager = Arc::new(Mutex::new(MultiAccountManager::new()));
         let (selected_tx, selected_rx) = watch::channel(None);
-        let warps = {
+        // The warp database opens while the window starts: whoever needs it waits for it to be
+        // there, and clicks until then do nothing
+        let (warps_tx, warps_rx) = watch::channel(None);
+        {
             let app = app.clone();
-            WarpService::start(&rt, crate::warps::store::default_path(), move |update| {
-                app.update(move |s, tx| s.warp_update(update, tx))
-            })
-        };
+            rt.spawn(async move {
+                let warps = WarpService::start(crate::warps::store::default_path(), move |update| {
+                    app.update(move |s, tx| s.warp_update(update, tx))
+                })
+                .await;
+                let _ = warps_tx.send(warps);
+            });
+        }
         let (port_tx, port_rx) = watch::channel(PortCommand::Open(ws_port));
 
         rt.spawn(settings_file.writer());
@@ -136,7 +143,13 @@ impl Services {
         if needs_admin {
             warn!("not capturing, administrator rights are needed");
         } else {
-            rt.spawn(super::forward_worker(app.clone(), manager.clone(), taps, captures, warps.clone()));
+            rt.spawn(super::forward_worker(
+                app.clone(),
+                manager.clone(),
+                taps,
+                captures,
+                warps_rx.clone(),
+            ));
         }
         rt.spawn(super::forward_logs(app.clone()));
 
@@ -149,7 +162,7 @@ impl Services {
             settings_file,
             no_update: no_update || std::env::var("NO_SELF_UPDATE").is_ok_and(|v| v == "1"),
             tray,
-            warps,
+            warps: warps_rx,
         }
     }
 
@@ -163,9 +176,10 @@ impl Services {
         self.settings_file.flush();
     }
 
-    /// Hands `command` to the warp database, and returns its job ([`crate::warps::service::Job`])
-    pub fn warp_command(&self, command: WarpCommand) -> crate::warps::service::Job {
-        self.warps.send(command)
+    /// Hands `command` to the warp database, and returns its job ([`crate::warps::service::Job`]),
+    /// or nothing while the database is still opening
+    pub fn warp_command(&self, command: WarpCommand) -> Option<crate::warps::service::Job> {
+        self.warps.borrow().as_ref().map(|warps| warps.send(command))
     }
 
     pub fn select_account(&self, uid: u32) {

@@ -352,7 +352,7 @@ gui = [
 ]
 stream = ["dep:axum", "dep:tower-http"]
 # Keeps every warp in a database, synced with the game's history
-warps = ["dep:rusqlite", "dep:lz-str", "dep:reqwest", "dep:url", "dep:regex"]
+warps = ["dep:rusqlite", "dep:lz-str", "dep:reqwest", "dep:url", "dep:regex", "dep:tokio-util"]
 pcap = ["dep:pcap"]
 # Reads .pcap files in pure Rust, with no libpcap to build or install
 pcap-parser = ["dep:pcaparse"]
