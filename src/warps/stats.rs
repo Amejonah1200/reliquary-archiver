@@ -274,10 +274,85 @@ pub fn pool_stats(
     stats
 }
 
-/// Each pull's outcome, in the order of `pulls`, which can hold any pools in any order. An outcome
+/// What each pull's record says: its outcome, the pity counter it was made at, and whether a
+/// correction is pinned to it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordedPull {
+    pub outcome: Outcome,
+    /// The counter the pull was made at: the 4 star counter for a 4 star, the 5 star counter
+    /// otherwise
+    pub pity: u32,
+    /// Whether a correction is pinned to the pull, at or after its row, so the outcome and pity
+    /// are the user's
+    pub corrected: bool,
+}
+
+/// Each pull's record, in the order of `pulls`, which can hold any pools in any order. An outcome
 /// that rests on the standard 5 stars rather than on what's known of the banner, or on the first
 /// 50/50 being played, is `Unknown`, for keeping outcomes somewhere they'd be taken as known. The
 /// user's corrections are. `complete` says the pulls reach back to the account's first warp
+pub fn recorded_pulls(
+    pulls: &[Pull],
+    rate_ups: &RateUps,
+    corrections: &HashMap<Pool, Corrections>,
+    complete: bool,
+    rarity: impl Fn(u32) -> Option<u8>,
+) -> Vec<RecordedPull> {
+    let none = Corrections::new();
+    let mut records = vec![
+        RecordedPull {
+            outcome: Outcome::None,
+            pity: 0,
+            corrected: false
+        };
+        pulls.len()
+    ];
+    for pool in Pool::ALL {
+        let corrections = corrections.get(&pool).unwrap_or(&none);
+        let mut ordered: Vec<usize> = (0..pulls.len()).filter(|&i| pulls[i].pool == pool).collect();
+        ordered.sort_by_key(|&i| pulls[i].sort_key());
+        let mut walk = Walk::new(pool, complete);
+        let mut pity4 = 0;
+        let mut pity5 = 0;
+        if let Some(start) = corrections.get(&(POOL_START, Place::After)) {
+            walk.set(start);
+            pity5 = start.pity5.unwrap_or(pity5);
+            pity4 = start.pity4.unwrap_or(pity4);
+        }
+        for i in ordered {
+            let pull = &pulls[i];
+            let at = pull.row.and_then(|row| corrections.get(&(row, Place::At)));
+            pity4 = at.and_then(|c| c.pity4).unwrap_or(pity4 + 1);
+            pity5 = at.and_then(|c| c.pity5).unwrap_or(pity5 + 1);
+            let outcome = match at.and_then(|c| c.outcome) {
+                Some(outcome) => walk.force(pull, outcome),
+                None => match walk.step(pull, rate_ups, &rarity) {
+                    (_, Some(Basis::Guess)) => Outcome::Unknown,
+                    (outcome, _) => outcome,
+                },
+            };
+            let after = pull.row.and_then(|row| corrections.get(&(row, Place::After)));
+            records[i] = RecordedPull {
+                outcome,
+                pity: if pull.rarity == 4 { pity4 } else { pity5 },
+                corrected: at.is_some() || after.is_some(),
+            };
+            match pull.rarity {
+                5 => pity5 = 0,
+                4 => pity4 = 0,
+                _ => {}
+            }
+            if let Some(after) = after {
+                walk.set(after);
+                pity5 = after.pity5.unwrap_or(pity5);
+                pity4 = after.pity4.unwrap_or(pity4);
+            }
+        }
+    }
+    records
+}
+
+/// Each pull's outcome, in the order of `pulls`, which can hold any pools in any order
 pub fn recorded_outcomes(
     pulls: &[Pull],
     rate_ups: &RateUps,
@@ -285,32 +360,10 @@ pub fn recorded_outcomes(
     complete: bool,
     rarity: impl Fn(u32) -> Option<u8>,
 ) -> Vec<Outcome> {
-    let none = Corrections::new();
-    let mut outcomes = vec![Outcome::None; pulls.len()];
-    for pool in Pool::ALL {
-        let corrections = corrections.get(&pool).unwrap_or(&none);
-        let mut ordered: Vec<usize> = (0..pulls.len()).filter(|&i| pulls[i].pool == pool).collect();
-        ordered.sort_by_key(|&i| pulls[i].sort_key());
-        let mut walk = Walk::new(pool, complete);
-        if let Some(start) = corrections.get(&(POOL_START, Place::After)) {
-            walk.set(start);
-        }
-        for i in ordered {
-            let pull = &pulls[i];
-            let at = pull.row.and_then(|row| corrections.get(&(row, Place::At)));
-            outcomes[i] = match at.and_then(|c| c.outcome) {
-                Some(outcome) => walk.force(pull, outcome),
-                None => match walk.step(pull, rate_ups, &rarity) {
-                    (_, Some(Basis::Guess)) => Outcome::Unknown,
-                    (outcome, _) => outcome,
-                },
-            };
-            if let Some(after) = pull.row.and_then(|row| corrections.get(&(row, Place::After))) {
-                walk.set(after);
-            }
-        }
-    }
-    outcomes
+    recorded_pulls(pulls, rate_ups, corrections, complete, rarity)
+        .into_iter()
+        .map(|record| record.outcome)
+        .collect()
 }
 
 /// Sets the counters and guarantees to what a [`Place::After`] correction says
