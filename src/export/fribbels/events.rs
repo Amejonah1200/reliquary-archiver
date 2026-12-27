@@ -94,6 +94,8 @@ macro_rules! capture_events {
 capture_events! {
     /// The account logged in, on a connection of its own or one another account used
     LoggedIn => internal;
+    /// Who plays the account and how far they've reached, from its login packet
+    AccountInfo(AccountInfo) => internal;
     /// Everything the export needs has arrived: the whole export, once per login
     Initialized(Export) => InitialScan;
     /// The account warped
