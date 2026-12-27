@@ -131,7 +131,9 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         )
     });
 
-    let mut session = CaptureSession::new(manager, true);
+    // Sources are dropped once they stop delivering readable packets, where other sources are
+    // reading as well: a capture that reads everything through one source can't afford that
+    let mut session = CaptureSession::new(manager, source.poisons_sources());
 
     'recv: loop {
         let packet = select! {
