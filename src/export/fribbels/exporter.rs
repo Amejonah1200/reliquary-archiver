@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use jiff::Timestamp;
 use reliquary::network::command::proto::Avatar::Avatar as ProtoCharacter;
 use reliquary::network::command::{GameCommand, command_id};
 use tracing::{debug, info, instrument, trace, warn};
@@ -15,9 +16,13 @@ pub struct OptimizerExporter {
     pub(super) initialized: bool,
     pub(super) uid: Option<u32>,
     pub(super) trailblazer: Option<&'static str>,
+    /// The Trailblazer's character id, kept alongside its name for the warp database
+    pub(super) trailblazer_id: Option<u32>,
     pub(super) banners: HashMap<u32, BannerInfo>,
     pub(super) gacha: GachaFunds,
     pub(super) materials: BTreeMap<u32, Material>,
+    /// When the bag of materials last arrived, so whoever serves it live can say how fresh it is
+    pub(super) materials_updated: Option<Timestamp>,
     pub(super) light_cones: BTreeMap<u32, LightCone>,
     pub(super) relics: BTreeMap<u32, Relic>,
     /// relic recon relics keep a stable id throughout the event
@@ -44,9 +49,11 @@ impl OptimizerExporter {
             initialized: false,
             uid: None,
             trailblazer: None,
+            trailblazer_id: None,
             banners: HashMap::new(),
             gacha: GachaFunds::default(),
             materials: BTreeMap::new(),
+            materials_updated: None,
             light_cones: BTreeMap::new(),
             relics: BTreeMap::new(),
             recon_relics: Vec::new(),
@@ -66,6 +73,12 @@ impl OptimizerExporter {
         self.trailblazer
     }
 
+    /// The trailblazer's character id, once it is known — the warp database keeps it, clients
+    /// resolve it from their game data
+    pub fn trailblazer_id(&self) -> Option<u32> {
+        self.trailblazer_id
+    }
+
     pub fn gacha_funds(&self) -> GachaFunds {
         self.gacha
     }
@@ -78,6 +91,11 @@ impl OptimizerExporter {
     /// Materials by id
     pub fn materials(&self) -> &BTreeMap<u32, Material> {
         &self.materials
+    }
+
+    /// When the bag of materials last arrived, once a packet has carried it
+    pub fn materials_updated(&self) -> Option<Timestamp> {
+        self.materials_updated
     }
 
     /// Light cones by unique id
@@ -102,9 +120,11 @@ impl OptimizerExporter {
         self.initialized = false;
         self.uid = None;
         self.trailblazer = None;
+        self.trailblazer_id = None;
         self.banners.clear();
         self.gacha = GachaFunds::default();
         self.materials.clear();
+        self.materials_updated = None;
         self.light_cones.clear();
         self.relics.clear();
         self.recon_relics.clear();
@@ -278,7 +298,7 @@ impl OptimizerExporter {
             relics: self.relics.values().cloned().collect(),
             characters: self.characters.values().cloned().collect(),
             recon_relics: self.recon_relics.clone(),
-            trailblazer_id: None,
+            trailblazer_id: self.trailblazer_id,
         };
 
         Some(export)

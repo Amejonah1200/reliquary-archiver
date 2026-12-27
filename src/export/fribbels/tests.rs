@@ -23,6 +23,7 @@ const HIMEKO: u32 = 1003; // 5* character
 const ARROWS: u32 = 20000; // 3* light cone
 const TWO_STAR_HEAD: u32 = 31011; // relic of set 101
 const CHARACTER_BANNER: u32 = 2001;
+const TRAILBLAZER: u32 = 8001; // a Destruction Trailblazer; even ids are Stelle, odd ones Caelus
 
 fn relic(unique_id: u32, main_affix_id: u32) -> ProtoRelic {
     ProtoRelic {
@@ -171,6 +172,19 @@ fn character_arriving_after_its_base_avatar_is_resolved_immediately() {
         .ingest_multipath_character(&path_data(MARCH_7TH))
         .expect("should be resolved");
     assert_eq!(character.level, 50);
+}
+
+#[test]
+fn the_trailblazer_s_character_id_is_kept_alongside_its_name() {
+    let mut exporter = OptimizerExporter::new();
+    exporter.ingest_character(&base_avatar(TRAILBLAZER, 80, 6));
+    exporter.ingest_multipath_character(&path_data(TRAILBLAZER));
+
+    // The capture keeps the Trailblazer's character id, not just the gender name derived from it,
+    // and the export carries it for the warp database to keep
+    assert_eq!(exporter.trailblazer(), Some("Caelus"));
+    assert_eq!(exporter.trailblazer_id(), Some(TRAILBLAZER));
+    assert_eq!(exporter.export().unwrap().trailblazer_id, Some(TRAILBLAZER));
 }
 
 #[test]
@@ -378,4 +392,45 @@ fn banners_are_read_with_their_rate_ups() {
     assert_eq!(banners[0].rate_up, [1009, 1110, 1207, 1511]);
     // The exporter keeps them for its own gacha results
     assert_eq!(exporter.banners()[&2142].rate_up_item_list, [1009, 1110, 1207, 1511]);
+}
+
+#[test]
+fn the_bag_says_when_it_last_arrived() {
+    use reliquary::network::command::proto::GetBagScRsp::GetBagScRsp;
+    use reliquary::network::command::proto::Material::Material as ProtoMaterial;
+
+    let mut exporter = OptimizerExporter::new();
+    assert!(exporter.materials_updated().is_none());
+
+    // A bag without any materials says nothing of when they arrived
+    exporter.handle_inventory(GetBagScRsp::default());
+    assert!(exporter.materials_updated().is_none());
+
+    // A bag carrying materials records when they arrived
+    let db = get_database();
+    let tid = db
+        .item_config
+        .0
+        .iter()
+        .map(|cfg| cfg.ID)
+        .find(|tid| {
+            export_proto_material(db, &ProtoMaterial {
+                tid: *tid,
+                num: 1,
+                ..Default::default()
+            })
+            .is_some()
+        })
+        .expect("the game data has an item that reads as a material");
+    exporter.handle_inventory(GetBagScRsp {
+        material_list: vec![ProtoMaterial {
+            tid,
+            num: 12,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(exporter.materials_updated().is_some());
+    assert_eq!(exporter.materials().len(), 1);
+    assert_eq!(exporter.materials().values().next().unwrap().count, 12);
 }
