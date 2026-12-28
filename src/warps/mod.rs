@@ -44,6 +44,8 @@ pub mod srs;
 pub mod stats;
 #[cfg(feature = "warps")]
 pub mod store;
+#[cfg(feature = "warps")]
+pub mod uigf;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
