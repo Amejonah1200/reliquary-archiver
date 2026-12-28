@@ -26,6 +26,8 @@ rusqlite = { optional = true, version = "0.43", features = ["bundled"] }
 # Star Rail Station backups are lz-string compressed
 lz-str = { optional = true, version = "0.2.1" }
 reqwest = { optional = true, version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
+# The art cache installs ring's crypto provider before reqwest builds its clients
+rustls = { optional = true, version = "0.23", default-features = false, features = ["ring", "std"] }
 # Translations: ICU messages and locale-aware formatting
 formatjs_intl = { optional = true, version = "2.2.4" }
 icu = { optional = true, version = "2.1" }
@@ -353,6 +355,8 @@ gui = [
 stream = ["dep:axum", "dep:tower-http"]
 # Keeps every warp in a database, synced with the game's history
 warps = ["dep:rusqlite", "dep:lz-str", "dep:reqwest", "dep:url", "dep:regex", "dep:tokio-util"]
+# Serves the banner art and the items' icons, passed through unchanged from hsr-warp-art
+art = ["warps", "dep:rustls"]
 pcap = ["dep:pcap"]
 # Reads .pcap files in pure Rust, with no libpcap to build or install
 pcap-parser = ["dep:pcaparse"]
