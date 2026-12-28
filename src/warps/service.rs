@@ -321,6 +321,9 @@ pub struct WarpService {
     pub(crate) store: Arc<Mutex<Store>>,
     /// What the service tells `/ws` clients of, for those connected to subscribe
     events: broadcast::Sender<WarpEvent>,
+    /// Why each account's last sync failed, until one works — the store doesn't keep it, and
+    /// `/status` reads it back from here
+    errors: Arc<Mutex<HashMap<u32, ApiError>>>,
 }
 
 impl WarpService {
@@ -329,6 +332,9 @@ impl WarpService {
         let (tx, rx) = mpsc::unbounded_channel();
         let report: Report = Arc::new(report);
         let events = broadcast::channel(EVENTS_KEPT).0;
+        // The sync errors live in the service's memory, shared with the worker that records them
+        // and with `/status`, which reads them back
+        let errors = Arc::new(Mutex::new(HashMap::new()));
         let Some(path) = path else {
             error!("there's no folder to keep the warp database in");
             report(Update::Unavailable(Unavailable::NoFolder));
@@ -348,7 +354,7 @@ impl WarpService {
         let (store, worker) = match opened {
             Ok(Ok(store)) => {
                 info!(path = %path.display(), "keeping warps");
-                (store.clone(), Worker::new(store, report, events.clone()))
+                (store.clone(), Worker::new(store, report, events.clone(), errors.clone()))
             }
             Ok(Err(e)) => {
                 error!(%e, path = %path.display(), "couldn't open the warp database");
@@ -370,12 +376,19 @@ impl WarpService {
             sent: Arc::default(),
             store,
             events,
+            errors,
         })
     }
 
     /// Subscribes to the events the service tells `/ws` clients of
     pub fn subscribe(&self) -> broadcast::Receiver<WarpEvent> {
         self.events.subscribe()
+    }
+
+    /// What went wrong on the account's last failed sync, if the service remembers — `/status`
+    /// shows it from here; the store doesn't keep it
+    pub async fn last_error(&self, uid: u32) -> Option<ApiError> {
+        self.errors.lock().await.get(&uid).cloned()
     }
 
     /// Pins a correction to the account's record — an empty one removes the correction there —
@@ -424,21 +437,27 @@ struct Worker {
     due: HashMap<u32, Instant>,
     /// Accounts whose last full sync failed, the next one is full again
     full_pending: HashSet<u32>,
-    /// Why each account's last sync failed, until one works
-    errors: HashMap<u32, ApiError>,
+    /// Why each account's last sync failed, until one works — the service's memory, shared with
+    /// `/status`, which reads it back
+    errors: Arc<Mutex<HashMap<u32, ApiError>>>,
     /// The command being handled, 0 for what the worker does on its own
     job: Job,
 }
 
 impl Worker {
-    fn new(store: Arc<Mutex<Store>>, report: Report, events: broadcast::Sender<WarpEvent>) -> Self {
+    fn new(
+        store: Arc<Mutex<Store>>,
+        report: Report,
+        events: broadcast::Sender<WarpEvent>,
+        errors: Arc<Mutex<HashMap<u32, ApiError>>>,
+    ) -> Self {
         Worker {
             store,
             report,
             events,
             due: HashMap::new(),
             full_pending: HashSet::new(),
-            errors: HashMap::new(),
+            errors,
             job: 0,
         }
     }
@@ -750,7 +769,7 @@ impl Worker {
                 Err(e) => error!(%e, uid, "couldn't keep the synced warps"),
             }
         }
-        self.errors.insert(uid, error.clone());
+        self.errors.lock().await.insert(uid, error.clone());
         match error {
             // The game said no — the key is dead — but it stays: /status keeps showing it, marked,
             // until a new one replaces it
@@ -791,7 +810,7 @@ impl Worker {
         if dropped > 0 {
             warn!(uid, dropped, "dropped live pulls the history never recognized");
         }
-        self.errors.remove(&uid);
+        self.errors.lock().await.remove(&uid);
         self.mark_synced(uid).await;
         if full {
             self.full_pending.remove(&uid);
@@ -1016,7 +1035,7 @@ impl Worker {
         let guard = self.store.lock().await;
         match summary(&guard, uid, Timestamp::now()) {
             Ok(mut summary) => {
-                summary.last_error = self.errors.get(&uid).cloned();
+                summary.last_error = self.errors.lock().await.get(&uid).cloned();
                 (self.report)(Update::Summary(Box::new(summary)));
             }
             Err(e) => error!(%e, "couldn't read the warps"),
@@ -1669,7 +1688,7 @@ pub struct KeyJson {
     pub valid: bool,
     /// When it last synced, and what went wrong when it didn't
     pub last_sync: Option<Timestamp>,
-    pub last_error: Option<String>,
+    pub last_error: Option<ApiError>,
     /// When the history is next looked at for the live pulls waiting, null when none wait or the
     /// key no longer works
     pub next_look: Option<Timestamp>,
@@ -1677,7 +1696,7 @@ pub struct KeyJson {
 
 /// How the account's status looks at `now`. `last_error` is what the service remembers of the
 /// account's last failed sync — the store doesn't keep it — and null when none is remembered
-pub fn status_json(store: &Store, uid: u32, now: Timestamp, last_error: Option<&str>) -> rusqlite::Result<StatusJson> {
+pub fn status_json(store: &Store, uid: u32, now: Timestamp, last_error: Option<&ApiError>) -> rusqlite::Result<StatusJson> {
     let account = store.account(uid)?;
     let next_look = next_look_for(store, uid, now)?;
     let authkey = store.authkey(uid)?.map(|key| {
@@ -1687,7 +1706,7 @@ pub fn status_json(store: &Store, uid: u32, now: Timestamp, last_error: Option<&
             obtained_at: state.obtained_at,
             valid: state.usable(now),
             last_sync: account.last_sync,
-            last_error: last_error.map(str::to_owned),
+            last_error: last_error.cloned(),
             next_look,
         }
     });
@@ -1700,6 +1719,12 @@ pub fn status_json(store: &Store, uid: u32, now: Timestamp, last_error: Option<&
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    /// A worker's map of sync errors, empty: most tests never sync, and those that do record
+    /// errors through `sync_failed` and read them back from what the worker reports
+    fn no_sync_errors() -> Arc<tokio::sync::Mutex<HashMap<u32, ApiError>>> {
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()))
+    }
 
     #[test]
     fn a_warp_with_nothing_running_shows_the_last_it_ran_and_collaborations_stay_open() {
@@ -2201,7 +2226,7 @@ mod tests {
             .unwrap();
 
         let now = at(10 * 3600);
-        let status = status_json(&store, UID, now, Some("the history said no")).unwrap();
+        let status = status_json(&store, UID, now, Some(&ApiError::Rejected("the history said no".into()))).unwrap();
         assert_eq!(status.uid, UID);
         let key = status.key.authkey.as_ref().unwrap();
         assert_eq!(key.origin, KeyOrigin::Capture);
@@ -2209,7 +2234,7 @@ mod tests {
         // An hour old, inside its window, and the game hasn't refused it
         assert!(key.valid);
         assert_eq!(key.last_sync, Some(at(9 * 3600)));
-        assert_eq!(key.last_error.as_deref(), Some("the history said no"));
+        assert_eq!(key.last_error, Some(ApiError::Rejected("the history said no".into())));
         // The 08:05 pull is in the 08:00 hour, published by 09:45; now is past that, so the
         // history is looked at again in ten minutes
         assert_eq!(key.next_look, Some(at(10 * 3600 + 600)));
@@ -2240,6 +2265,7 @@ mod tests {
                 }
             }),
             broadcast::channel(EVENTS_KEPT).0,
+            no_sync_errors(),
         );
         // No authkey, as after one expired: the sync stops before it asks the history
         worker.handle(Command::Sync(801234567)).await;
@@ -2263,6 +2289,7 @@ mod tests {
                 }
             }),
             broadcast::channel(EVENTS_KEPT).0,
+            no_sync_errors(),
         );
         worker.sync_failed(UID, ApiError::Throttled, &[], true, false).await;
         // Another account doesn't have it, and coming back it's still there
@@ -2283,7 +2310,7 @@ mod tests {
 
         const UID: u32 = 801234567;
         let store = Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap()));
-        let mut worker = Worker::new(store.clone(), Arc::new(|_| {}), broadcast::channel(EVENTS_KEPT).0);
+        let mut worker = Worker::new(store.clone(), Arc::new(|_| {}), broadcast::channel(EVENTS_KEPT).0, no_sync_errors());
 
         // The capture's export carries the Trailblazer's character id, which stays out of its JSON
         let export = Export {
@@ -2341,6 +2368,7 @@ mod tests {
                 }
             }),
             broadcast::channel(EVENTS_KEPT).0,
+            no_sync_errors(),
         );
         // As on login: the account is shown first, then the game describes its banners
         worker.handle(Command::Show(UID)).await;
@@ -2375,6 +2403,7 @@ mod tests {
                 }
             }),
             broadcast::channel(EVENTS_KEPT).0,
+            no_sync_errors(),
         );
         rusqlite::Connection::open(&path)
             .unwrap()
@@ -2406,6 +2435,7 @@ mod tests {
                     }
                 }),
                 broadcast::channel(EVENTS_KEPT).0,
+                no_sync_errors(),
             )
         };
         let pull = |n: i64, item_id: u32, rarity: u8| Pull {
@@ -2491,6 +2521,7 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap())),
             Arc::new(|_| {}),
             broadcast::channel(EVENTS_KEPT).0,
+            no_sync_errors(),
         );
         let pulls = [
             pull(0, 2142, 1003, 5),
@@ -2525,6 +2556,7 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap())),
             Arc::new(|_| {}),
             broadcast::channel(EVENTS_KEPT).0,
+            no_sync_errors(),
         );
         into.handle(Command::ImportCsv {
             content: std::fs::read(&path).unwrap(),

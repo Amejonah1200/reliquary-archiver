@@ -10,7 +10,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 #[cfg(feature = "warps")]
-use axum::routing::put;
+use axum::routing::{post, put};
 use axum::{Extension, Json, Router};
 use futures::sink::SinkExt;
 use futures::stream::{SplitSink, StreamExt};
@@ -35,8 +35,11 @@ use crate::accounts::{Captured, SharedManager};
 #[cfg(feature = "warps")]
 use crate::warps::{
     Pool, csv,
-    service::Command::{ImportCsv, ImportSrs},
-    service::{AccountJson, FundsJson, GachaStandingJson, PullJson, WarpEvent, WarpService, gacha_json, json_from_pulls},
+    service::Command::{ImportCsv, ImportSrs, Sync},
+    service::{
+        AccountJson, BannerJson, FundsJson, GachaStandingJson, PullJson, WarpEvent, WarpService, banner_json, banners_json, gacha_json,
+        json_from_pulls, status_json,
+    },
     stats::{Correction, Outcome, Place},
     store::HeldAccount,
     uigf,
@@ -277,7 +280,11 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
         .route("/accounts/{uid}/inventory", get(inventory_handler))
         .route("/accounts/{uid}/gacha", get(gacha_handler))
         .route("/accounts/{uid}/gacha/pulls", get(pulls_handler).post(pulls_upload_handler))
-        .route("/accounts/{uid}/gacha/corrections", put(corrections_handler));
+        .route("/accounts/{uid}/gacha/corrections", put(corrections_handler))
+        .route("/accounts/{uid}/status", get(status_handler))
+        .route("/accounts/{uid}/status/sync", post(status_sync_handler))
+        .route("/info/banners", get(banners_handler))
+        .route("/info/banners/{id}", get(banner_handler));
     let service = service
         .route("/ws", get(ws_handler))
         .fallback(not_found_handler)
@@ -1101,6 +1108,136 @@ async fn pulls_handler(
     }
 }
 
+/// Whether the archiver is keeping the account up to date: the keys it syncs with — where they came
+/// from, whether they still work, when the history was last asked and what went wrong when it
+/// wasn't, and when it's next looked at — all belonging to the key. An account it has never heard
+/// of answers with an empty `key` rather than a 404, like `/gacha`
+#[cfg(feature = "warps")]
+async fn status_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = state.warp_service() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, NO_WARP_HISTORY);
+    };
+    // What went wrong on the last sync is the service's memory, not the store's
+    let last_error = service.last_error(uid).await;
+    let store = service.store.lock().await;
+    match status_json(&store, uid, Timestamp::now(), last_error.as_ref()) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+/// Fetches the history from the game now. The service handles commands one at a time and a sync
+/// walks the game's history API pool by pool, so this answers `202` once queued rather than
+/// blocking: the outcome is observable in `/status` as `last_sync`, `last_error` and `next_look`
+/// move. A sync needs a working authkey — when there isn't one the queued command fails and
+/// `last_error` says why
+#[cfg(feature = "warps")]
+async fn status_sync_handler(Path(uid): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = state.warp_service() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, NO_WARP_HISTORY);
+    };
+    service.send(Sync(uid));
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Every banner the database knows, as JSON: what it features and when it ran. The baked list
+/// from Star Rail Station and what the capture has seen are both in the database. The query
+/// narrows — the filters combine
+#[cfg(feature = "warps")]
+async fn banners_handler(
+    Query(query): Query<BannersQuery>,
+    Extension(state): Extension<Arc<WebSocketServerState>>,
+) -> axum::response::Response {
+    let Some(service) = state.warp_service() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, NO_WARP_HISTORY);
+    };
+    let store = service.store.lock().await;
+    match banners_json(&store) {
+        Ok(banners) => match narrowed_banners(banners, &query, Timestamp::now()) {
+            Ok(banners) => Json(banners).into_response(),
+            Err(reason) => error(StatusCode::BAD_REQUEST, reason),
+        },
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+/// What a `GET /info/banners` request may ask to narrow the banners by
+#[cfg(feature = "warps")]
+#[derive(Deserialize)]
+struct BannersQuery {
+    /// Only the banners of these warp types, comma separated
+    gacha_type: Option<String>,
+    /// Only the banners running now: begun, and not ended — one that doesn't end counts as
+    /// running. Any value asks for it; the value itself says nothing
+    active: Option<String>,
+    /// Only the banners from this time on, as RFC 3339 or Unix seconds
+    since: Option<String>,
+    /// Only the banners up to this time, as RFC 3339 or Unix seconds
+    until: Option<String>,
+    /// Only the banners featuring this item, in rate_up or off
+    item: Option<String>,
+}
+
+/// The banners the query keeps, each filter combining with the next: the warp types `gacha_type`
+/// names, the banners running now when `active` asks, the window `since`/`until` sets — begun
+/// before it ends and ended after it begins, or never ending — and the banners `item` features,
+/// in `rate_up` or `off`. `Err` for a `gacha_type`/`item` that isn't an id or a `since`/`until`
+/// that isn't a time
+#[cfg(feature = "warps")]
+fn narrowed_banners(banners: Vec<BannerJson>, query: &BannersQuery, now: Timestamp) -> Result<Vec<BannerJson>, String> {
+    let wanted = gacha_type_filter(query.gacha_type.as_deref())?;
+    let since = time_filter(query.since.as_deref())?;
+    let until = time_filter(query.until.as_deref())?;
+    let item = match query.item.as_deref().map(str::trim).filter(|item| !item.is_empty()) {
+        Some(item) => Some(item.parse().map_err(|_| format!("'{item}' isn't an item id"))?),
+        None => None,
+    };
+    let active = query.active.is_some();
+    Ok(banners
+        .into_iter()
+        .filter(|banner| {
+            wanted.as_ref().is_none_or(|types| types.contains(&banner.gacha_type))
+                && (!active
+                    || (banner.begin.is_some_and(|begin| begin <= now) && banner.end.is_none_or(|end| end >= now)))
+                // `since` keeps the banners still running from then on — or never ending; `until`
+                // the banners that began by then, or whose beginning isn't known. Together they
+                // keep the banners overlapping the window they set
+                && since.is_none_or(|since| banner.end.is_none_or(|end| end >= since))
+                && until.is_none_or(|until| banner.begin.is_none_or(|begin| begin <= until))
+                && item.is_none_or(|item| banner.rate_up.contains(&item) || banner.off.contains(&item))
+        })
+        .collect())
+}
+
+/// A time a query asked for, as RFC 3339 or Unix seconds, or nothing when it didn't ask — the
+/// empty string asking for nothing too
+#[cfg(feature = "warps")]
+fn time_filter(text: Option<&str>) -> Result<Option<Timestamp>, String> {
+    let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let time = text
+        .parse::<Timestamp>()
+        .ok()
+        .or_else(|| Timestamp::from_second(text.parse().ok()?).ok())
+        .ok_or_else(|| format!("'{text}' isn't a time, as RFC 3339 or Unix seconds"))?;
+    Ok(Some(time))
+}
+
+/// The banner `id`, or 404 when the database doesn't know it
+#[cfg(feature = "warps")]
+async fn banner_handler(Path(id): Path<u32>, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
+    let Some(service) = state.warp_service() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, NO_WARP_HISTORY);
+    };
+    let store = service.store.lock().await;
+    match banner_json(&store, id) {
+        Ok(Some(banner)) => Json(banner).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "the database doesn't know that banner"),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
 async fn send_serialized_message<T: Serialize>(sender: &mut SplitSink<WebSocket, Message>, message: T) -> Result<(), Box<dyn Error>> {
     let message = serde_json::to_string(&message)?;
     sender.send(Message::Text(Utf8Bytes::from(message))).await?;
@@ -1259,6 +1396,25 @@ mod tests {
             body.len()
         );
         request.push_str(body);
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let head = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the response has no headers");
+        let headers = String::from_utf8_lossy(&response[..head]).to_lowercase();
+        (headers, response[head + 4..].to_vec())
+    }
+
+    /// One POST of the server's `path` without a body, answering with the response's headers,
+    /// lowercased, and its body
+    async fn post(port: u16, path: &str) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
 
         let mut response = Vec::new();
@@ -1756,6 +1912,9 @@ mod tests {
             "/accounts/1/inventory",
             "/accounts/1/gacha",
             "/accounts/1/gacha/pulls",
+            "/accounts/1/status",
+            "/info/banners",
+            "/info/banners/2900",
         ] {
             let (headers, body) = fetch(port, path, "").await;
             assert!(headers.starts_with("http/1.1 503"), "{path}: {headers}");
@@ -1770,6 +1929,12 @@ mod tests {
             r#"{"gacha_type": 11, "anchor": 0, "place": "after"}"#,
         )
         .await;
+        assert!(headers.starts_with("http/1.1 503"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!(NO_WARP_HISTORY));
+
+        // So does the sync, which takes a POST and queues a command rather than reading a body
+        let (headers, body) = post(port, "/accounts/1/status/sync").await;
         assert!(headers.starts_with("http/1.1 503"), "{headers}");
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"], serde_json::json!(NO_WARP_HISTORY));
@@ -2562,6 +2727,268 @@ mod tests {
         // A warp type the game doesn't number is refused
         let (headers, _) = put(port, &corrections, r#"{"gacha_type": 99, "anchor": 0, "place": "after"}"#).await;
         assert!(headers.starts_with("http/1.1 400"), "{headers}");
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_banners_narrow_by_type_window_item_and_active() {
+        use reliquary_archiver::export::gacha::Banner;
+
+        use crate::accounts::MultiAccountManager;
+
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-banners-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
+        // A character banner running now and never ending, a light cone banner that ended, and a
+        // collab character banner that hasn't begun. The baked banners are in the database too,
+        // so each answer is checked against the whole list, and the seeded ones checked to be
+        // where they should be
+        let now = Timestamp::now();
+        let at = |seconds: i64| crate::warps::from_second(now.as_second() + seconds);
+        {
+            let mut store = service.store.lock().await;
+            store
+                .save_banners(&[
+                    Banner {
+                        gacha_id: 2900,
+                        begin: at(-100_000),
+                        end: None,
+                        rate_up: vec![1506],
+                    },
+                    Banner {
+                        gacha_id: 3900,
+                        begin: at(-1_000_000),
+                        end: Some(at(-100_000)),
+                        rate_up: vec![12002],
+                    },
+                    Banner {
+                        gacha_id: 5900,
+                        begin: at(100_000),
+                        end: None,
+                        rate_up: vec![1506],
+                    },
+                ])
+                .unwrap();
+        }
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warps: watch::channel(Some(service.clone())).1,
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+        let parse = |body: Vec<u8>| -> Vec<serde_json::Value> { serde_json::from_slice(&body).unwrap() };
+        let ids =
+            |banners: &[serde_json::Value]| -> Vec<u64> { banners.iter().map(|banner| banner["gacha_id"].as_u64().unwrap()).collect() };
+        let bound = |time: Timestamp| time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+        // Every banner as the database holds it, the seeded ones among them
+        let (headers, body) = fetch(port, "/info/banners", "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let all = parse(body);
+        assert!(ids(&all).contains(&2900), "{:?}", ids(&all));
+
+        // By warp type: exactly the list's banners of those types, the seeded running one among
+        // them. Unix seconds here, comma separated
+        let (_, body) = fetch(port, "/info/banners?gacha_type=11", "").await;
+        let narrowed = parse(body);
+        assert!(ids(&narrowed).contains(&2900), "{:?}", ids(&narrowed));
+        assert!(narrowed.iter().all(|banner| banner["gacha_type"] == 11), "{narrowed:?}");
+        let expected: Vec<u64> = all
+            .iter()
+            .filter(|banner| banner["gacha_type"] == 11)
+            .map(|banner| banner["gacha_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids(&narrowed), expected);
+
+        // Running now: begun and not ended — the seeded running one among them, the ended and
+        // the not-yet-begun ones out
+        let (_, body) = fetch(port, "/info/banners?active", "").await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&2900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&3900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+        let now_bound = bound(now);
+        assert!(narrowed.iter().all(|banner| {
+            banner["begin"].as_str().is_some_and(|begin| begin <= now_bound.as_str())
+                && banner["end"].as_str().is_none_or(|end| end >= now_bound.as_str())
+        }));
+
+        // From a time on: the ones still running then, or never ending — the seeded never-ending
+        // one among them, the ended one out. Up to a time: the ones begun by then, the seeded
+        // not-yet-begun one out
+        let since = at(-50_000);
+        let (_, body) = fetch(port, &format!("/info/banners?since={}", since.as_second()), "").await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&3900), "{narrowed_ids:?}");
+        assert!(
+            narrowed
+                .iter()
+                .all(|banner| banner["end"].is_null() || banner["end"].as_str().unwrap() >= bound(since).as_str())
+        );
+        let until = at(-50_000);
+        let (_, body) = fetch(port, &format!("/info/banners?until={}", until.strftime("%Y-%m-%dT%H:%M:%SZ")), "").await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&3900) && narrowed_ids.contains(&2900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+        assert!(
+            narrowed
+                .iter()
+                .all(|banner| banner["begin"].is_null() || banner["begin"].as_str().unwrap() <= bound(until).as_str())
+        );
+
+        // Together they keep the banners overlapping the window: the running one overlaps it,
+        // the ended one ended before it began, the not-yet-begun one begins after it ends
+        let (_, body) = fetch(
+            port,
+            &format!("/info/banners?since={}&until={}", at(-50_000).as_second(), at(50_000).as_second()),
+            "",
+        )
+        .await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&2900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&3900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+
+        // Featuring an item, in rate_up or off: the seeded ones featuring it among them, and
+        // nothing that doesn't
+        let (_, body) = fetch(port, "/info/banners?item=1506", "").await;
+        let narrowed = parse(body);
+        let narrowed_ids = ids(&narrowed);
+        assert!(narrowed_ids.contains(&2900) && narrowed_ids.contains(&5900), "{narrowed_ids:?}");
+        assert!(!narrowed_ids.contains(&3900), "{narrowed_ids:?}");
+        let want = serde_json::json!(1506);
+        assert!(
+            narrowed.iter().all(|banner| {
+                banner["rate_up"].as_array().unwrap().contains(&want) || banner["off"].as_array().unwrap().contains(&want)
+            })
+        );
+
+        // What isn't an id or a time is refused
+        let (headers, body) = fetch(port, "/info/banners?gacha_type=99", "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!("99 isn't a warp type"));
+        let (headers, body) = fetch(port, "/info/banners?item=many", "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], serde_json::json!("'many' isn't an item id"));
+        let (headers, body) = fetch(port, "/info/banners?since=yesterday", "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["error"],
+            serde_json::json!("'yesterday' isn't a time, as RFC 3339 or Unix seconds")
+        );
+
+        stop.abort();
+        service.finish().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_status_serves_the_sync_machinery_and_a_sync_can_be_asked_for() {
+        use crate::accounts::MultiAccountManager;
+        use crate::warps::api::HistoryKey;
+        use crate::warps::store::KeyOrigin;
+
+        const UID: u32 = 801234567;
+        let dir = std::env::temp_dir().join(format!("reliquary-archiver-status-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = Arc::new(
+            WarpService::start(Some(dir.join("warps.sqlite3")), |_| {})
+                .await
+                .expect("the service starts"),
+        );
+        let pulled = crate::warps::from_second(Timestamp::now().as_second() - 60);
+        {
+            let mut store = service.store.lock().await;
+            store
+                .set_authkey(UID, &HistoryKey::for_region(false, "authkey".into()), KeyOrigin::Capture, pulled)
+                .unwrap();
+            store.set_synced(UID, pulled).unwrap();
+            store
+                .record_live(UID, &reliquary_archiver::export::fribbels::Pull {
+                    gacha_id: 2142,
+                    request_no: Some(1576),
+                    captured_at: pulled,
+                    banner: None,
+                    items: vec![reliquary_archiver::export::fribbels::PulledItem {
+                        item_id: 20011,
+                        rarity: Some(3),
+                    }],
+                })
+                .unwrap();
+        }
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warps: watch::channel(Some(service.clone())).1,
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/status"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["uid"], serde_json::json!(UID));
+        let key = &body["key"]["authkey"];
+        assert_eq!(key["origin"], serde_json::json!("capture"));
+        assert_eq!(serde_json::from_value::<Timestamp>(key["obtained_at"].clone()).unwrap(), pulled);
+        // A minute old, inside its window, and the game hasn't refused it
+        assert_eq!(key["valid"], serde_json::json!(true));
+        assert_eq!(serde_json::from_value::<Timestamp>(key["last_sync"].clone()).unwrap(), pulled);
+        assert_eq!(key["last_error"], serde_json::Value::Null);
+        // The live pull is looked for once its hour is published, which is after it was made
+        let look: Timestamp = serde_json::from_value(key["next_look"].clone()).unwrap();
+        assert!(look > pulled, "{look} is not after the pull it looks for");
+
+        // The game refuses the key: it stays here, marked — not worth asking the history with, and
+        // no next look planned, but the sync record stays with it
+        service.store.lock().await.refuse_authkey(UID, Timestamp::now()).unwrap();
+        let (headers, body) = fetch(port, &format!("/accounts/{UID}/status"), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let key = &body["key"]["authkey"];
+        assert_eq!(key["valid"], serde_json::json!(false));
+        assert_eq!(key["next_look"], serde_json::Value::Null);
+        assert_eq!(serde_json::from_value::<Timestamp>(key["last_sync"].clone()).unwrap(), pulled);
+
+        // An account never heard of answers with an empty key rather than a 404
+        let (headers, body) = fetch(port, &format!("/accounts/{}/status", UID + 1), "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "uid": UID + 1,
+                "key": {},
+            })
+        );
+
+        // A sync is queued rather than waited on: the answer is 202, and the outcome lands in
+        // /status. The key is refused by now, so the queued sync ends without asking the history,
+        // which keeps this test off the network
+        let (headers, _) = post(port, &format!("/accounts/{UID}/status/sync")).await;
+        assert!(headers.starts_with("http/1.1 202"), "{headers}");
 
         stop.abort();
         service.finish().await;
