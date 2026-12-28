@@ -153,7 +153,8 @@ pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
     counted!(metrics::material_inventory(uid, materials));
 }
 
-/// A relic the account gained, changed or lost, named by its set, slot and mainstat
+/// A relic the account gained, changed or lost, named by its set, slot and mainstat, with its sub
+/// stats so a deleted one can still be rebuilt from the record
 pub fn relic(uid: Option<u32>, action: &'static str, relic: &Relic) {
     counted!(metrics::item_changed(uid, "relic", action));
     if !Tracking::current().tracks_items() {
@@ -171,6 +172,7 @@ pub fn relic(uid: Option<u32>, action: &'static str, relic: &Relic) {
         rarity = relic.rarity,
         level = relic.level,
         mainstat = %relic.mainstat,
+        substats = %serde_json::to_string(&relic.substats).unwrap_or_default(),
         location = %relic.location,
         "relic changed"
     );
