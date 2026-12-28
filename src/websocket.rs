@@ -1263,4 +1263,69 @@ mod tests {
         service.finish().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[tokio::test]
+    async fn the_root_answers_a_liveness_of_which_build_this_is() {
+        use crate::accounts::MultiAccountManager;
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warps: watch::channel(None).1,
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        let (headers, body) = fetch(port, "/", "").await;
+        assert!(headers.starts_with("http/1.1 200"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["status"], serde_json::json!("ok"));
+        assert_eq!(body["version"], serde_json::json!(env!("CARGO_PKG_VERSION")));
+        assert!(body["uptime_seconds"].as_u64().is_some(), "{body}");
+        assert_eq!(body["features"]["warps"], serde_json::json!(cfg!(feature = "warps")));
+        assert_eq!(body["features"]["stream"], serde_json::json!(true));
+
+        stop.abort();
+    }
+
+    #[tokio::test]
+    async fn every_error_answers_with_a_json_body_saying_why() {
+        use crate::accounts::MultiAccountManager;
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warps: watch::channel(None).1,
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        // An address no route answers with is a JSON 404, like every other error
+        let (headers, body) = fetch(port, "/nothing-here", "").await;
+        assert!(headers.starts_with("http/1.1 404"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["error"].as_str().is_some_and(|error| error.contains("no route")), "{body}");
+
+        // A path parameter that isn't a number is refused by axum's extractor before the handler
+        // runs, and its rejection is wrapped into the same JSON error
+        let (headers, body) = fetch(port, "/accounts/not-a-number", "").await;
+        assert!(headers.starts_with("http/1.1 400"), "{headers}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["error"].as_str().is_some(), "{body}");
+
+        // The wrap happens before the compression layer, so a client that accepts gzip gets the
+        // JSON error compressed — the body is gzip, not the wrapped text
+        let (headers, body) = fetch(port, "/nothing-here", "gzip").await;
+        assert!(headers.contains("content-encoding: gzip"), "{headers}");
+        assert!(
+            body.windows(2).any(|window| window == [0x1f, 0x8b]),
+            "the error body isn't compressed: {body:?}"
+        );
+
+        stop.abort();
+    }
 }
