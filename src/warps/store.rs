@@ -30,7 +30,7 @@ pub fn default_path() -> Option<PathBuf> {
     crate::dirs::data_dir().map(|dir| dir.join("warps.sqlite3"))
 }
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = r#"
 CREATE TABLE pulls (
@@ -145,6 +145,57 @@ const REFUSED_AT: &str = r#"
 ALTER TABLE authkeys ADD COLUMN refused_at INTEGER;
 "#;
 
+/// What version 6 adds: the account's accounting — one row per change worth keeping, kept whether
+/// `--log-tracking` asked for it or not. A pull (its gacha_id, num and request_no), a currency's
+/// new balance (only the balance — the delta is derived from the rows around it), a relic or light
+/// cone the account lost (its id — the held-items tables keep the whole item), or a character or
+/// material that changed (the whole item). Append-only: nothing updates or deletes a row, so a
+/// change still reads back after the account has moved on from it
+const ACCOUNTING: &str = r#"
+CREATE TABLE accounting (
+    uid    INTEGER NOT NULL,
+    -- Unix seconds
+    time   INTEGER NOT NULL,
+    -- What changed: 'pull', 'currency', 'relic', 'light cone', 'character' or 'material'
+    kind   TEXT NOT NULL,
+    -- The change as JSON: a pull's gacha_id, num and request_no; a currency's name and current
+    -- balance; a lost relic's or light cone's id; a character's or material's whole self
+    detail TEXT NOT NULL
+);
+-- No `source` column on purpose: every row here is learned from the capture, so `source` would
+-- say `live` on all of them. A future writer that records changes learned elsewhere should bring
+-- the column back and backfill the rows this table already holds with `live`
+CREATE INDEX accounting_by_account ON accounting (uid, time);
+"#;
+
+/// What version 6 also adds: the account's relics and light cones, one row each — the whole item
+/// as JSON, sub stats and all — with a flag saying whether the account still holds it. Rows are
+/// never removed: a relic the account deleted stays, flagged, so a later export can still rebuild
+/// what was lost. The accounting marks the deletions; these tables hold what was lost
+const HELD_ITEMS: &str = r#"
+CREATE TABLE relics (
+    uid      INTEGER NOT NULL,
+    -- The relic's unique id in the game
+    relic_id INTEGER NOT NULL,
+    -- The whole relic as JSON, sub stats and all
+    data     TEXT    NOT NULL,
+    -- 1 once the account has lost the relic; the row stays either way
+    deleted  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (uid, relic_id)
+);
+
+CREATE TABLE light_cones (
+    uid           INTEGER NOT NULL,
+    -- The light cone's unique id in the game
+    light_cone_id INTEGER NOT NULL,
+    -- The whole light cone as JSON, sub stats and all
+    data          TEXT    NOT NULL,
+    -- 1 once the account has lost the light cone; the row stays either way
+    deleted       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (uid, light_cone_id)
+);
+"#;
+
 /// How far apart in time the same live request can be seen twice. A counter that comes again
 /// further apart than this is the counter starting over, not the same request
 const SAME_REQUEST_WITHIN: SignedDuration = SignedDuration::from_hours(24);
@@ -257,6 +308,19 @@ pub struct Merged {
     pub confirmed_pulls: Vec<Pull>,
 }
 
+/// One change the accounting holds of an account: what changed, when, and the change itself as
+/// JSON — a pull's gacha_id, num and request_no; a currency's name and balance; a lost relic's or
+/// light cone's id; a character's or material's whole self
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountingRow {
+    pub time: Timestamp,
+    pub kind: String,
+    pub detail: serde_json::Value,
+    /// For a currency row, what moved it: this balance minus the one before it. `None` for the
+    /// first row of a currency and for every other kind
+    pub delta: Option<i64>,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -283,24 +347,32 @@ impl Store {
         match version {
             0 => {
                 conn.execute_batch(&format!(
-                    "BEGIN; {SCHEMA} {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"
+                    "BEGIN; {SCHEMA} {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} {ACCOUNTING} {HELD_ITEMS} COMMIT;"
                 ))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             1 => {
-                conn.execute_batch(&format!("BEGIN; {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"))?;
+                conn.execute_batch(&format!(
+                    "BEGIN; {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} {ACCOUNTING} {HELD_ITEMS} COMMIT;"
+                ))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             2 => {
-                conn.execute_batch(&format!("BEGIN; {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"))?;
+                conn.execute_batch(&format!(
+                    "BEGIN; {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT} {ACCOUNTING} {HELD_ITEMS} COMMIT;"
+                ))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             3 => {
-                conn.execute_batch(&format!("BEGIN; {TRAILBLAZER_ID} {REFUSED_AT} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {TRAILBLAZER_ID} {REFUSED_AT} {ACCOUNTING} {HELD_ITEMS} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             4 => {
-                conn.execute_batch(&format!("BEGIN; {REFUSED_AT} COMMIT;"))?;
+                conn.execute_batch(&format!("BEGIN; {REFUSED_AT} {ACCOUNTING} {HELD_ITEMS} COMMIT;"))?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            5 => {
+                conn.execute_batch(&format!("BEGIN; {ACCOUNTING} {HELD_ITEMS} COMMIT;"))?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
@@ -999,6 +1071,114 @@ impl Store {
             })?
             .collect()
     }
+
+    /// Records one change to the account's accounting: `kind` says what changed — a pull, a
+    /// currency, an item — and `detail` carries the change as JSON. Append-only: the row stays,
+    /// so what became of the account can still be read back after it has moved on
+    pub fn record_accounting(&self, uid: u32, at: Timestamp, kind: &str, detail: &serde_json::Value) -> rusqlite::Result<()> {
+        self.conn
+            .execute("INSERT INTO accounting (uid, time, kind, detail) VALUES (?1, ?2, ?3, ?4)", params![
+                uid,
+                at.as_second(),
+                kind,
+                detail.to_string()
+            ])?;
+        Ok(())
+    }
+
+    /// What the accounting holds of an account — the changes from `since` on, of one `kind`, or
+    /// all of them, oldest first, the first `limit` of those (all of them when `limit` is `None`)
+    pub fn accounting(
+        &self,
+        uid: u32,
+        since: Option<Timestamp>,
+        kind: Option<&str>,
+        limit: Option<usize>,
+    ) -> rusqlite::Result<Vec<AccountingRow>> {
+        // SQLite reads `LIMIT -1` as no limit, so an absent `limit` asks for every row that matches
+        let limit = limit.map_or(-1, |limit| limit as i64);
+        // A currency row's delta is what moved it: this balance minus the one before it, read off
+        // all the account's rows. The delta is computed in the CTE, before `since` and `kind`
+        // narrow what comes back, so the first row `since` keeps still reads its delta off the row
+        // `since` left behind
+        let mut statement = self.conn.prepare(
+            "WITH changes AS (
+                 SELECT time, rowid, kind, detail,
+                        CASE WHEN kind = 'currency' THEN
+                            json_extract(detail, '$.balance')
+                                - lag(json_extract(detail, '$.balance'))
+                                      over (partition by json_extract(detail, '$.name') order by time, rowid)
+                        END AS delta
+                 FROM accounting
+                 WHERE uid = ?1
+             )
+             SELECT time, kind, detail, delta
+             FROM changes
+             WHERE (?2 IS NULL OR time >= ?2) AND (?3 IS NULL OR kind = ?3)
+             ORDER BY time, rowid
+             LIMIT ?4",
+        )?;
+        statement
+            .query_map(params![uid, since.map(|at| at.as_second()), kind, limit], |row| {
+                Ok(AccountingRow {
+                    time: from_second(row.get(0)?),
+                    kind: row.get(1)?,
+                    detail: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default(),
+                    delta: row.get(3)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// Keeps the account's relics as the capture has seen them: each one's whole self, sub stats
+    /// and all. A relic seen again is the account's, even if it was once flagged lost
+    pub fn save_relics(&self, uid: u32, relics: &[fribbels::Relic]) -> rusqlite::Result<()> {
+        for relic in relics {
+            let json = serde_json::to_string(relic).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            self.conn.execute(
+                "INSERT INTO relics (uid, relic_id, data, deleted) VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT (uid, relic_id) DO UPDATE SET data = ?3, deleted = 0",
+                params![uid, relic._uid, json],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Flags the account's relics as lost. The rows stay, so what was lost can still be rebuilt
+    pub fn delete_relics(&self, uid: u32, relic_ids: &[u32]) -> rusqlite::Result<()> {
+        let mut statement = self
+            .conn
+            .prepare("UPDATE relics SET deleted = 1 WHERE uid = ?1 AND relic_id = ?2")?;
+        for relic_id in relic_ids {
+            statement.execute(params![uid, relic_id])?;
+        }
+        Ok(())
+    }
+
+    /// Keeps the account's light cones as the capture has seen them: each one's whole self, sub
+    /// stats and all. A light cone seen again is the account's, even if it was once flagged lost
+    pub fn save_light_cones(&self, uid: u32, light_cones: &[fribbels::LightCone]) -> rusqlite::Result<()> {
+        for light_cone in light_cones {
+            let json = serde_json::to_string(light_cone).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            self.conn.execute(
+                "INSERT INTO light_cones (uid, light_cone_id, data, deleted) VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT (uid, light_cone_id) DO UPDATE SET data = ?3, deleted = 0",
+                params![uid, light_cone._uid, json],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Flags the account's light cones as lost. The rows stay, so what was lost can still be rebuilt
+    pub fn delete_light_cones(&self, uid: u32, light_cone_ids: &[u32]) -> rusqlite::Result<()> {
+        let mut statement = self
+            .conn
+            .prepare("UPDATE light_cones SET deleted = 1 WHERE uid = ?1 AND light_cone_id = ?2")?;
+        for light_cone_id in light_cone_ids {
+            statement.execute(params![uid, light_cone_id])?;
+        }
+        Ok(())
+    }
 }
 
 fn place_str(place: Place) -> &'static str {
@@ -1504,6 +1684,157 @@ mod tests {
         store.set_authkey(UID, &key, KeyOrigin::Link, from_second(300)).unwrap();
         let replaced = store.authkey(UID).unwrap().unwrap();
         assert_eq!((replaced.origin, replaced.refused_at), (KeyOrigin::Link, None));
+    }
+
+    #[test]
+    fn a_version_five_database_gains_the_v6_tables() {
+        // A database from version 5 — the version before accounting — migrates forward to it
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(&format!("{SCHEMA} {CORRECTIONS} {EXPORTS} {TRAILBLAZER_ID} {REFUSED_AT}"))
+            .unwrap();
+        old.pragma_update(None, "user_version", 5).unwrap();
+        let store = Store::setup(old).unwrap();
+
+        // The accounting table takes a row and reads it back
+        store
+            .record_accounting(UID, from_second(100), "pull", &serde_json::json!({"gacha_id": 3021, "num": 10}))
+            .unwrap();
+        let rows = store.accounting(UID, None, None, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "pull");
+        assert_eq!(rows[0].detail, serde_json::json!({"gacha_id": 3021, "num": 10}));
+
+        // So do the held-items tables
+        store
+            .save_relics(UID, &[fribbels::Relic {
+                _uid: 7,
+                ..Default::default()
+            }])
+            .unwrap();
+        store
+            .save_light_cones(UID, &[fribbels::LightCone {
+                _uid: 9,
+                ..Default::default()
+            }])
+            .unwrap();
+    }
+
+    #[test]
+    fn the_accounting_is_appended_and_read_back_by_since_kind_and_limit() {
+        let store = Store::open_in_memory().unwrap();
+
+        let pull = serde_json::json!({"gacha_id": 3021, "num": 10, "request_no": 1});
+        let first_jade = serde_json::json!({"name": "stellar jade", "balance": 4000});
+        let spent_jade = serde_json::json!({"name": "stellar jade", "balance": 2400});
+        let lost_relic = serde_json::json!({"id": 7});
+        store.record_accounting(UID, from_second(100), "currency", &first_jade).unwrap();
+        store.record_accounting(UID, from_second(200), "pull", &pull).unwrap();
+        store.record_accounting(UID, from_second(300), "currency", &spent_jade).unwrap();
+        store.record_accounting(UID, from_second(400), "relic", &lost_relic).unwrap();
+        // Another account's change doesn't mix in
+        store
+            .record_accounting(UID + 1, from_second(500), "pull", &serde_json::json!({"gacha_id": 1, "num": 1}))
+            .unwrap();
+
+        let all = store.accounting(UID, None, None, None).unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].time, from_second(100));
+        assert_eq!(all[0].kind, "currency");
+        // The detail reads back as the JSON that went in
+        assert_eq!(all[0].detail, first_jade);
+        assert_eq!(all[1].detail, pull);
+        assert_eq!(all[2].detail, spent_jade);
+        assert_eq!(all[3].detail, lost_relic);
+        // A currency's delta is the balance it moved from: the first row of a currency has none,
+        // the second carries the spend, and nothing else does
+        assert_eq!(all[0].delta, None);
+        assert_eq!(all[1].delta, None);
+        assert_eq!(all[2].delta, Some(-1600));
+        assert_eq!(all[3].delta, None);
+
+        // `since` keeps the changes from that time on
+        let since = store.accounting(UID, Some(from_second(200)), None, None).unwrap();
+        assert_eq!(since.len(), 3);
+        // The first currency row `since` keeps still reads its delta off the row `since` left behind
+        assert_eq!(since[0].detail, pull);
+        assert_eq!(since[1].delta, Some(-1600));
+
+        // `kind` keeps one kind
+        let pulls = store.accounting(UID, None, Some("pull"), None).unwrap();
+        assert_eq!(pulls.len(), 1);
+        assert_eq!(pulls[0].detail, pull);
+
+        // `limit` keeps the first of those
+        let first = store.accounting(UID, None, None, Some(2)).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[1].time, from_second(200));
+    }
+
+    #[test]
+    fn a_lost_relic_stays_whole_for_a_later_export() {
+        let store = Store::open_in_memory().unwrap();
+        let relic = fribbels::Relic {
+            _uid: 7,
+            substats: vec![fribbels::Substat {
+                key: "ATK%".into(),
+                value: 5.4,
+                count: 1,
+                step: 0,
+            }],
+            ..Default::default()
+        };
+        store.save_relics(UID, &[relic.clone()]).unwrap();
+
+        // The account loses it: the row stays, flagged, holding the relic's whole self
+        store.delete_relics(UID, &[7]).unwrap();
+        let (data, deleted): (String, i64) = store
+            .conn
+            .query_row(
+                "SELECT data, deleted FROM relics WHERE uid = ?1 AND relic_id = ?2",
+                params![UID, 7],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(deleted, 1);
+        // The stored row holds the relic whole: its sub stats read straight back out
+        let parsed: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(
+            parsed["substats"],
+            serde_json::json!([{"key": "ATK%", "value": 5.4, "count": 1, "step": 0}])
+        );
+
+        // Seen again, it's the account's once more
+        store.save_relics(UID, &[relic]).unwrap();
+        let deleted: i64 = store
+            .conn
+            .query_row(
+                "SELECT deleted FROM relics WHERE uid = ?1 AND relic_id = ?2",
+                params![UID, 7],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted, 0);
+    }
+
+    #[test]
+    fn a_lost_light_cone_stays_whole_too() {
+        let store = Store::open_in_memory().unwrap();
+        let light_cone = fribbels::LightCone {
+            _uid: 9,
+            ..Default::default()
+        };
+        store.save_light_cones(UID, &[light_cone]).unwrap();
+        store.delete_light_cones(UID, &[9]).unwrap();
+
+        let deleted: i64 = store
+            .conn
+            .query_row(
+                "SELECT deleted FROM light_cones WHERE uid = ?1 AND light_cone_id = ?2",
+                params![UID, 9],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted, 1);
     }
 
     #[test]
