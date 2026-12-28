@@ -99,6 +99,27 @@ note that the build script (`build.rs`) downloads the necessary game data and co
 
 the window can be translated, but there are no translations yet. see [docs/i18n.md](./docs/i18n.md) for how to add a language.
 
+## docker
+
+the image builds for both `linux/amd64` and `linux/arm64`: the build stage runs natively on your machine and zig cross-compiles for the other architecture (`cargo-zigbuild`), so compiling involves no emulation at all — the arm64 binary is produced at close to native speed (measured 2m59s against amd64's 2m48s on one machine), where QEMU would make it many times slower. Building both platforms costs about twice a single-platform build, since each architecture compiles once.
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 --tag reliquary-archiver --load .
+```
+
+running the arm64 image on an x86 machine needs QEMU's binfmt registered (`docker run --privileged --rm tonistiigi/binfmt --install arm64`); building doesn't.
+
+the image runs the archiver listening for TZSP-mirrored traffic, serving the websocket/HTTP API, and keeping the warp database:
+
+```sh
+docker run --rm -p 23313:23313 -p 37008:37008/udp -v archiver-data:/data reliquary-archiver
+```
+
+- point your capture tool's TZSP mirror at port 37008/udp
+- the websocket server and the HTTP API listen on 23313 (see [API.md](./API.md))
+- the warp database lives in the `/data` volume (`RELIQUARY_ARCHIVER_DATA_DIR`)
+- arguments can be overridden: `docker run --rm reliquary-archiver --help`
+
 ## pcap instructions
 
 When running with the `pcap` feature (optional on Windows, required on Linux),
