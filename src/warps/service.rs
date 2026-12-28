@@ -362,6 +362,8 @@ impl WarpService {
                 // they log in. Only `/metrics` reads what was kept back, so a build without counting
                 // reads nothing
                 counted!(preload_exports(&store).await);
+                counted!(preload_exports(&store).await);
+                counted!(preload_pulls(&store).await);
                 (store.clone(), Worker::new(store, report, events.clone(), errors.clone()))
             }
             Ok(Err(e)) => {
@@ -463,6 +465,36 @@ async fn preload_exports(store: &Arc<Mutex<Store>>) {
         Ok(_) => {}
         Err(e) => warn!(%e, "couldn't read back what the last run kept of the accounts"),
     }
+}
+
+/// Counts the pulls the database keeps of each account before anything is captured, so the
+/// pulls-kept gauge starts at what the last run kept rather than nothing until the run records
+/// a pull. The live capture replaces these as it learns what an account is now
+#[cfg(feature = "metrics")]
+async fn preload_pulls(store: &Arc<Mutex<Store>>) {
+    let store = store.lock().await;
+    let accounts = match store.accounts() {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            warn!(%e, "couldn't read back the accounts the last run kept");
+            return;
+        }
+    };
+    // Nothing was kept of any account, so there is nothing to start from
+    if accounts.is_empty() {
+        return;
+    }
+    debug!(accounts = accounts.len(), "counting the pulls the last run kept of each account");
+    for uid in &accounts {
+        match store.pull_count(*uid) {
+            Ok(total) => {
+                debug!(uid, total, "the pulls-kept gauge starts at what the database kept of this account");
+                metrics::preloaded_pulls(*uid, total);
+            }
+            Err(e) => warn!(%e, uid, "couldn't read back how many pulls the last run kept"),
+        }
+    }
+    info!(num = accounts.len(), "counted the pulls the last run kept of the accounts");
 }
 
 struct Worker {

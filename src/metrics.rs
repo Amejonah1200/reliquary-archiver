@@ -258,6 +258,12 @@ pub fn preloaded(uid: u32, state: &ExportState) {
     }
 }
 
+/// What the database keeps of an account's pulls, counted before this run captures anything, so the
+/// gauge starts at what the last run kept rather than nothing until the run records a pull
+pub fn preloaded_pulls(uid: u32, total: usize) {
+    kept(uid, total);
+}
+
 /// One item of `kind` the account gained, changed or lost through `action`
 pub fn item_changed(uid: Option<u32>, kind: &'static str, action: &'static str) {
     metrics::counter!(names::ITEM_CHANGES_TOTAL, "uid" => account(uid), "kind" => kind, "action" => action).increment(1);
@@ -447,6 +453,14 @@ mod tests {
         });
         assert!(partial.contains("reliquary_holdings{kind=\"relics\",uid=\"602857786\"} 3"));
         assert!(!partial.contains("reliquary_currency_balance"));
+
+        // The pulls the database keeps are counted the same way, before this run records any
+        let kept = counted(|| preloaded_pulls(602857786, 1_281));
+        assert!(kept.contains("reliquary_pulls_kept{uid=\"602857786\"} 1281"));
+        // Counting what was kept isn't counting it as recorded, added or dropped by this run
+        assert!(!kept.contains("reliquary_pulls_recorded_total"));
+        assert!(!kept.contains("reliquary_pulls_added_total"));
+        assert!(!kept.contains("reliquary_pulls_dropped_total"));
     }
 
     #[test]
