@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use futures::FutureExt;
+use reliquary_archiver::export::tracking::Tracking;
 use tracing::{debug, error, info};
 
 use crate::capture::SourceSpec;
@@ -47,6 +48,24 @@ mod shutdown;
 mod stall;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod warps;
+
+/// What `--log-tracking` logs as accounting lines, one per change with how much changed as `num`
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum LogTracking {
+    /// Pulls, gacha currency and credits
+    Gacha,
+    /// Those, plus the account's relics, light cones, characters and materials
+    Full,
+}
+
+impl LogTracking {
+    fn tracking(self) -> Tracking {
+        match self {
+            LogTracking::Full => Tracking::Full,
+            LogTracking::Gacha => Tracking::Gacha,
+        }
+    }
+}
 
 #[derive(Parser, Debug, Clone)]
 struct Args {
@@ -110,6 +129,11 @@ struct Args {
     /// Print out all log lines in JSON format instead of the default text format
     #[arg(long)]
     json: bool,
+
+    /// Log every change to the account's gacha currency, pulls and credits as its own line, with
+    /// how much changed as `num`. `full` accounts for relics, light cones, characters and materials too
+    #[arg(long, value_enum)]
+    log_tracking: Option<LogTracking>,
 
     /// Folder to keep the warp database in, instead of the app's data folder
     #[cfg(feature = "warps")]
@@ -195,6 +219,9 @@ async fn main() {
     }
 
     debug!(?args, "the arguments this run was given");
+
+    // The accounting lines the flag asks for are a lib concern, so it lives in the lib's own target
+    Tracking::set(args.log_tracking.map(LogTracking::tracking).unwrap_or(Tracking::Off));
 
     // Where the `/metrics` counts go, before anything gets counted
     counted!(reliquary_archiver::metrics::install());

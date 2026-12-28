@@ -165,6 +165,7 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         streaming,
         export = !args.no_export,
         poison_sources = source.poisons_sources(),
+        tracking = ?reliquary_archiver::export::tracking::Tracking::current(),
         "the capture loop is set up"
     );
 
