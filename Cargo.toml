@@ -97,6 +97,10 @@ image = { optional = true, version = "0.25", default-features = false, features 
 jxl-oxide = { optional = true, version = "0.12", default-features = false }
 # Checks downloaded warp art against the SHA-256 its manifest gives
 sha2 = { optional = true, version = "0.11" }
+# Counts what the capture and the warp database learn, for the Prometheus exposition
+metrics = { version = "0.24", optional = true }
+metrics-prometheus = { version = "0.11.2", optional = true }
+prometheus = { version = "0.14.0", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 self_update = { version = "0.44.0", features = ['ureq', 'rustls'], default-features = false }
@@ -328,6 +332,9 @@ syn = "2"
 
 [features]
 default = ["pcap", "stream", "warps"]
+# Counts what the capture and the warp database learn, and serves it as Prometheus text. Opt-in:
+# not in default, so a build without it has no counting and no `/metrics` route
+metrics = ["dep:metrics", "dep:metrics-prometheus", "dep:prometheus"]
 gui = [
     "stream",
     "warps",

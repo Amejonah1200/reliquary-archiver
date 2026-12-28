@@ -20,6 +20,10 @@ use reliquary_archiver::export::fribbels::{CaptureEvent, OptimizerEvent};
 #[cfg(feature = "warps")]
 use reliquary_archiver::export::fribbels::{GachaFunds, Material};
 #[cfg(feature = "warps")]
+use reliquary_archiver::export::tracking;
+#[cfg(feature = "metrics")]
+use reliquary_archiver::metrics;
+#[cfg(feature = "warps")]
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -273,6 +277,9 @@ async fn serve(port: u16, state: &Arc<WebSocketServerState>, cors_origins: &[Str
     let local_addr = listener.local_addr().map_err(|e| ServerError::Other(e.to_string()))?;
 
     let service = Router::new().route("/", get(liveness_handler));
+    // The counted metrics as Prometheus text, while the build counts them
+    #[cfg(feature = "metrics")]
+    let service = service.route("/metrics", get(metrics_handler));
     // The accounts' endpoints, while the build keeps warp histories
     #[cfg(feature = "warps")]
     let service = service
@@ -353,6 +360,7 @@ struct LivenessJson {
 struct LivenessFeatures {
     warps: bool,
     art: bool,
+    metrics: bool,
     /// The capture the server rides on: this module only exists with it, so it's always true
     stream: bool,
 }
@@ -366,10 +374,21 @@ async fn liveness_handler(Extension(state): Extension<Arc<WebSocketServerState>>
         features: LivenessFeatures {
             warps: cfg!(feature = "warps"),
             art: cfg!(feature = "art"),
+            metrics: cfg!(feature = "metrics"),
             stream: true,
         },
     })
     .into_response()
+}
+
+/// Everything counted so far, in the text format Prometheus scrapes. The route is only there when
+/// the `metrics` feature is built in, since without it nothing is counted to serve.
+#[cfg(feature = "metrics")]
+async fn metrics_handler() -> axum::http::Response<String> {
+    axum::http::Response::builder()
+        .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+        .body(metrics::render())
+        .unwrap()
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, Extension(state): Extension<Arc<WebSocketServerState>>) -> axum::response::Response {
@@ -1109,11 +1128,14 @@ async fn pulls_handler(
     };
     match format {
         PullFormat::Json => Json(records).into_response(),
-        PullFormat::Csv => axum::http::Response::builder()
-            .header(header::CONTENT_TYPE, "text/csv")
-            .body(axum::body::Body::from(csv::write_wire(&records)))
-            .expect("that's a valid header")
-            .into_response(),
+        PullFormat::Csv => {
+            tracking::pulls_downloaded(uid, records.len());
+            axum::http::Response::builder()
+                .header(header::CONTENT_TYPE, "text/csv")
+                .body(axum::body::Body::from(csv::write_wire(&records)))
+                .expect("that's a valid header")
+                .into_response()
+        }
         PullFormat::Uigf => Json(uigf::write(uid, &records)).into_response(),
     }
 }
@@ -2214,6 +2236,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn the_answers_are_compressed_only_for_the_clients_that_accept_them() {
+        use crate::accounts::MultiAccountManager;
+
+        // Give the metrics answer something to say, so it's big enough to be worth compressing
+        metrics::install();
+        ::metrics::counter!("reliquary_packets_total").increment(1);
+
+        let state = Arc::new(WebSocketServerState {
+            manager: Arc::new(std::sync::Mutex::new(MultiAccountManager::new())),
+            captures: broadcast::channel(16).0,
+            selected_account_rx: watch::channel(None).1,
+            client_count: watch::channel(0).0,
+            started: std::time::Instant::now(),
+            warps: watch::channel(None).1,
+        });
+        let (port, stop) = serve(0, &state, &[]).await.unwrap();
+
+        // A client that accepts gzip gets the answer compressed with it
+        let (headers, body) = fetch(port, "/metrics", "gzip").await;
+        assert!(headers.contains("content-encoding: gzip"), "{headers}");
+        assert!(!String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
+
+        // A client that accepts deflate gets the answer compressed with that instead
+        let (headers, body) = fetch(port, "/metrics", "deflate").await;
+        assert!(headers.contains("content-encoding: deflate"), "{headers}");
+        assert!(!String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
+
+        // A client that accepts neither gets the answer as it is
+        let (headers, body) = fetch(port, "/metrics", "").await;
+        assert!(!headers.contains("content-encoding"), "{headers}");
+        assert!(String::from_utf8_lossy(&body).contains("reliquary_packets_total"));
+
+        stop.abort();
+    }
+
     #[tokio::test]
     async fn the_root_answers_a_liveness_of_which_build_this_is() {
         use crate::accounts::MultiAccountManager;
@@ -2236,6 +2295,7 @@ mod tests {
         assert!(body["uptime_seconds"].as_u64().is_some(), "{body}");
         assert_eq!(body["features"]["warps"], serde_json::json!(cfg!(feature = "warps")));
         assert_eq!(body["features"]["art"], serde_json::json!(cfg!(feature = "art")));
+        assert_eq!(body["features"]["metrics"], serde_json::json!(cfg!(feature = "metrics")));
         assert_eq!(body["features"]["stream"], serde_json::json!(true));
 
         stop.abort();

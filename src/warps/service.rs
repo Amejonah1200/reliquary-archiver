@@ -17,6 +17,9 @@ use futures::{AsyncWrite, AsyncWriteExt};
 use jiff::{SignedDuration, Timestamp};
 use reliquary_archiver::export::database::get_database;
 use reliquary_archiver::export::fribbels::{CaptureEvent, GachaFunds, Material};
+use reliquary_archiver::export::tracking;
+#[cfg(feature = "metrics")]
+use reliquary_archiver::metrics;
 use serde::Serialize;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::time::Instant;
@@ -354,6 +357,11 @@ impl WarpService {
         let (store, worker) = match opened {
             Ok(Ok(store)) => {
                 info!(path = %path.display(), "keeping warps");
+                // What the last run kept of each account is counted before anything is captured, so
+                // `/metrics` starts where the accounts last stood rather than showing nothing until
+                // they log in. Only `/metrics` reads what was kept back, so a build without counting
+                // reads nothing
+                counted!(preload_exports(&store).await);
                 (store.clone(), Worker::new(store, report, events.clone(), errors.clone()))
             }
             Ok(Err(e)) => {
@@ -425,6 +433,35 @@ impl WarpService {
         if self.tx.send(Message::Stop(done)).is_ok() {
             finished.await.ok();
         }
+    }
+}
+
+/// Counts what the database kept of each account before anything is captured, so `/metrics` starts
+/// where the accounts last stood rather than showing nothing until they log in. The live capture
+/// replaces these as it learns what an account is now
+#[cfg(feature = "metrics")]
+async fn preload_exports(store: &Arc<Mutex<Store>>) {
+    match store.lock().await.export_states() {
+        Ok(states) if !states.is_empty() => {
+            debug!(accounts = states.len(), "counting what the last run kept of each account");
+            for (uid, state) in &states {
+                debug!(
+                    uid,
+                    funds = ?state.funds,
+                    credit = state.credit,
+                    relics = state.relics,
+                    light_cones = state.light_cones,
+                    materials = state.materials,
+                    characters = state.characters,
+                    "the exposition starts from what this account last stood at"
+                );
+                metrics::preloaded(*uid, state);
+            }
+            info!(num = states.len(), "counted what the last run kept of the accounts");
+        }
+        // Nothing was kept of any account, so there is nothing to start from
+        Ok(_) => {}
+        Err(e) => warn!(%e, "couldn't read back what the last run kept of the accounts"),
     }
 }
 
@@ -525,16 +562,24 @@ impl Worker {
                         items = request.items.len(),
                         "the warp service was told of a pull"
                     );
-                    let kept = self.store.lock().await.record_live(uid, &request);
-                    match kept {
-                        Ok(true) => {
+                    let (res, total) = {
+                        let mut write_guard = self.store.lock().await;
+                        let res = write_guard.record_live(uid, &request);
+                        // Where the account's history stands after it, for the accounting line
+                        let total = write_guard.pull_count(uid).unwrap_or(0);
+                        drop(write_guard);
+                        (res, total)
+                    };
+                    match (res, total) {
+                        (Ok(true), total) => {
+                            tracking::pull_recorded(uid, request.gacha_id, request.items.len(), total);
                             info!(uid, gacha_id = request.gacha_id, pulls = request.items.len(), "kept a warp");
                             self.schedule(uid).await;
                             self.report_accounts().await;
                             self.show(uid).await;
                         }
-                        Ok(false) => {}
-                        Err(e) => error!(%e, uid, "couldn't keep a warp"),
+                        (Ok(false), _) => {}
+                        (Err(e), _) => error!(%e, uid, "couldn't keep a warp"),
                     }
                 }
                 CaptureEvent::WarpAuthkey(authkey) => {
@@ -755,9 +800,14 @@ impl Worker {
         // The pools fetched before it failed are whole, keep them. The one it failed in isn't:
         // keeping its newest pulls would let the next sync stop at them, short of the rest
         if !fetched.is_empty() {
-            let merged = self.store.lock().await.merge_history(uid, fetched, Sources::API);
-            match merged {
-                Ok(merged) => {
+            let kept = {
+                let mut store_write = self.store.lock().await;
+                let merged = store_write.merge_history(uid, fetched, Sources::API);
+                (merged, store_write.pull_count(uid).unwrap_or(0))
+            };
+            match kept {
+                (Ok(merged), total) => {
+                    tracking::pulls_merged(uid, "history", merged.added, merged.confirmed, total);
                     info!(
                         uid,
                         added = merged.added,
@@ -766,7 +816,7 @@ impl Worker {
                     );
                     self.pulls_confirmed(uid, &merged.confirmed_pulls).await;
                 }
-                Err(e) => error!(%e, uid, "couldn't keep the synced warps"),
+                (Err(e), _) => error!(%e, uid, "couldn't keep the synced warps"),
             }
         }
         self.errors.lock().await.insert(uid, error.clone());
@@ -796,7 +846,7 @@ impl Worker {
     }
 
     async fn sync_succeeded(&mut self, uid: u32, fetched: &[Pull], pools: &[Pool], full: bool, quiet: bool) {
-        let (merged, dropped) = {
+        let (merged, dropped, total) = {
             let mut store_write = self.store.lock().await;
             let merged = store_write.merge_history(uid, fetched, Sources::API);
             let dropped = store_write
@@ -805,9 +855,10 @@ impl Worker {
                     warn!(%e, uid, "couldn't drop stale live pulls");
                     0
                 });
-            (merged, dropped)
+            (merged, dropped, store_write.pull_count(uid).unwrap_or(0))
         };
         if dropped > 0 {
+            tracking::pulls_dropped(uid, dropped, total);
             warn!(uid, dropped, "dropped live pulls the history never recognized");
         }
         self.errors.lock().await.remove(&uid);
@@ -819,6 +870,7 @@ impl Worker {
         self.schedule(uid).await;
         match merged {
             Ok(merged) => {
+                tracking::pulls_merged(uid, "history", merged.added, merged.confirmed, total);
                 info!(uid, added = merged.added, confirmed = merged.confirmed, waiting, "synced warps");
                 if !quiet || merged.added + merged.confirmed > 0 {
                     self.notice(Notice::Synced {
@@ -924,11 +976,13 @@ impl Worker {
                 Err(e) => warn!(%e, uid, "couldn't keep the pity the backup gives for pulls typed in by hand"),
             }
         }
+        let total = store_write.pull_count(uid).unwrap_or(0);
         drop(store_write);
         let imported = merged.is_ok();
         match merged {
             Ok(merged) => {
                 let known = chosen.pulls.len() - merged.added - merged.confirmed;
+                tracking::pulls_merged(uid, "SRS", merged.added, merged.confirmed, total);
                 info!(
                     uid,
                     profile = %chosen.key,
@@ -971,6 +1025,7 @@ impl Worker {
         let written = export_csv_from_pulls(self.store.clone(), &mut file, uid, &mut pulls).await;
         match written {
             Ok(()) => {
+                tracking::pulls_exported(uid, pulls.len(), &path);
                 info!(uid, pulls = pulls.len(), "exported the warps as CSV");
                 Some(Notice::Exported { pulls: pulls.len(), path })
             }
@@ -1010,10 +1065,12 @@ impl Worker {
         if let Err(e) = store_write.add_rate_ups(&read.rate_ups) {
             warn!(%e, uid, "couldn't keep what the CSV tells about banners");
         }
+        let total = store_write.pull_count(uid).unwrap_or(0);
         drop(store_write);
         match merged {
             Ok(merged) => {
                 let known = read.pulls.len() - merged.added - merged.confirmed;
+                tracking::pulls_merged(uid, "CSV", merged.added, merged.confirmed, total);
                 info!(uid, added = merged.added, "imported warps from a CSV");
                 self.notice(Notice::CsvImported {
                     new: merged.added + merged.confirmed,
