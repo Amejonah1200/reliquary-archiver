@@ -170,6 +170,7 @@ impl WebSocketServerState {
             *clients = clients.saturating_add_signed(change);
             count = *clients;
         });
+        counted!(metrics::websocket_clients(count));
         count
     }
 }

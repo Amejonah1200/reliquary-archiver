@@ -11,6 +11,8 @@ use reliquary::network::command::command_id::{PlayerLoginFinishScRsp, PlayerLogi
 use reliquary::network::command::{GameCommand, GameCommandError};
 use reliquary::network::{ConnectionPacket, ConnectionPacketError, GamePacket, GameSniffer, NetworkError};
 use reliquary_archiver::export::fribbels::Export;
+#[cfg(feature = "metrics")]
+use reliquary_archiver::metrics;
 use tracing::{debug, info, trace, warn};
 
 use crate::accounts::{Captured, MultiAccountManager, SharedManager};
@@ -77,6 +79,10 @@ impl CaptureSession {
     }
 
     pub async fn handle_packet(&mut self, packet: Packet) -> Vec<SessionEvent> {
+        // What `/metrics` learns from this packet, when counting is built in. Its length is read
+        // here, before the packet itself is moved into decoding.
+        counted!(metrics::packet_read(packet.data.len()));
+
         let mut events = self.decode_packet(packet).await;
 
         // Anything that got this far was game traffic, whether or not it decoded
@@ -84,6 +90,10 @@ impl CaptureSession {
             let change = self.stall.traffic(Instant::now());
             push_stall_change(&mut events, change);
         }
+
+        counted!(for event in &events {
+            count_event(event);
+        });
 
         events
     }
@@ -304,6 +314,23 @@ async fn with_exporters<T: Send + 'static>(
             warn!(%e, "the thread that read the account's exporters stopped");
             None
         }
+    }
+}
+
+/// Counts what the session reports for `/metrics`. Captures carry their own accounting through
+/// `reliquary_archiver::export::tracking`, which counts them as it logs them, so they are not here.
+#[cfg(feature = "metrics")]
+fn count_event(event: &SessionEvent) {
+    match event {
+        SessionEvent::ConnectionEstablished => metrics::connection_established(),
+        SessionEvent::Disconnected => metrics::disconnected(),
+        SessionEvent::PacketsDecoded(num) => metrics::messages(*num),
+        SessionEvent::LoginFinished => metrics::login_finished(),
+        SessionEvent::DecryptionKeyMissing => metrics::decryption_key_missing(),
+        SessionEvent::DecodeError => metrics::decode_error(),
+        SessionEvent::Stalled => metrics::stalled(),
+        SessionEvent::Recovered => metrics::recovered(),
+        SessionEvent::Capture(_) => {}
     }
 }
 
