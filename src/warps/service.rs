@@ -597,6 +597,18 @@ impl Worker {
                     let (res, total) = {
                         let mut write_guard = self.store.lock().await;
                         let res = write_guard.record_live(uid, &request);
+                        // A kept pull carries its accounting line — a repeat isn't a change, so
+                        // it carries none — timed when the capture saw it
+                        if matches!(res, Ok(true)) {
+                            let detail = serde_json::json!({
+                                "gacha_id": request.gacha_id,
+                                "num": request.items.len(),
+                                "request_no": request.request_no,
+                            });
+                            if let Err(e) = write_guard.record_accounting(uid, request.captured_at, "pull", &detail) {
+                                warn!(%e, uid, "couldn't keep the accounting line for a warp");
+                            }
+                        }
                         // Where the account's history stands after it, for the accounting line
                         let total = write_guard.pull_count(uid).unwrap_or(0);
                         drop(write_guard);
@@ -639,6 +651,14 @@ impl Worker {
                     if let Err(e) = store.save_export(uid, &export, Timestamp::now()) {
                         warn!(%e, uid, "couldn't keep the account's export");
                     }
+                    // The held-items tables are seeded from the export, so a relic or light cone
+                    // the account loses during this capture still reads back whole
+                    if let Err(e) = store.save_relics(uid, &export.relics) {
+                        warn!(%e, uid, "couldn't keep the account's relics");
+                    }
+                    if let Err(e) = store.save_light_cones(uid, &export.light_cones) {
+                        warn!(%e, uid, "couldn't keep the account's light cones");
+                    }
                     // The Trailblazer's character id rides the export but stays out of its JSON;
                     // the account's own column keeps it, filled in on this capture
                     if let Some(trailblazer_id) = export.trailblazer_id {
@@ -663,9 +683,91 @@ impl Worker {
                         oneric_shards = funds.oneric_shards,
                         "keeping the account's currency in the warp database"
                     );
-                    match self.store.lock().await.set_currency(uid, funds, Timestamp::now()) {
+                    let store = self.store.lock().await;
+                    let at = Timestamp::now();
+                    match store.set_currency(uid, funds, at) {
                         Ok(()) => debug!(uid, "kept the account's currency"),
                         Err(e) => warn!(%e, uid, "couldn't keep the account's currency"),
+                    }
+                    // Both currencies carry a line, even when a balance didn't move: a currency
+                    // row keeps only its balance, and the delta is read off the rows around them
+                    for (name, balance) in [("stellar jade", funds.stellar_jade), ("oneiric shard", funds.oneric_shards)] {
+                        let detail = serde_json::json!({"name": name, "balance": balance});
+                        if let Err(e) = store.record_accounting(uid, at, "currency", &detail) {
+                            warn!(%e, uid, "couldn't keep the accounting line for the account's currency");
+                        }
+                    }
+                }
+                CaptureEvent::RelicsChanged(relics) => {
+                    debug!(uid, count = relics.len(), "the warp service was told which relics changed");
+                    if let Err(e) = self.store.lock().await.save_relics(uid, &relics) {
+                        warn!(%e, uid, "couldn't keep the changed relics");
+                    }
+                }
+                CaptureEvent::RelicsDeleted(relic_ids) => {
+                    debug!(uid, count = relic_ids.len(), "the warp service was told which relics were lost");
+                    let store = self.store.lock().await;
+                    if let Err(e) = store.delete_relics(uid, &relic_ids) {
+                        warn!(%e, uid, "couldn't flag the lost relics");
+                    }
+                    // The accounting marks a loss by its id: the held-items tables keep the relic
+                    // whole, so the line only needs to say which one went
+                    let at = Timestamp::now();
+                    for relic_id in &relic_ids {
+                        let detail = serde_json::json!({"id": relic_id});
+                        if let Err(e) = store.record_accounting(uid, at, "relic", &detail) {
+                            warn!(%e, uid, "couldn't keep the accounting line for a lost relic");
+                        }
+                    }
+                }
+                CaptureEvent::LightConesChanged(light_cones) => {
+                    debug!(
+                        uid,
+                        count = light_cones.len(),
+                        "the warp service was told which light cones changed"
+                    );
+                    if let Err(e) = self.store.lock().await.save_light_cones(uid, &light_cones) {
+                        warn!(%e, uid, "couldn't keep the changed light cones");
+                    }
+                }
+                CaptureEvent::LightConesDeleted(light_cone_ids) => {
+                    debug!(
+                        uid,
+                        count = light_cone_ids.len(),
+                        "the warp service was told which light cones were lost"
+                    );
+                    let store = self.store.lock().await;
+                    if let Err(e) = store.delete_light_cones(uid, &light_cone_ids) {
+                        warn!(%e, uid, "couldn't flag the lost light cones");
+                    }
+                    let at = Timestamp::now();
+                    for light_cone_id in &light_cone_ids {
+                        let detail = serde_json::json!({"id": light_cone_id});
+                        if let Err(e) = store.record_accounting(uid, at, "light cone", &detail) {
+                            warn!(%e, uid, "couldn't keep the accounting line for a lost light cone");
+                        }
+                    }
+                }
+                CaptureEvent::CharactersChanged(characters) => {
+                    debug!(uid, count = characters.len(), "the warp service was told which characters changed");
+                    let store = self.store.lock().await;
+                    let at = Timestamp::now();
+                    for character in &characters {
+                        let detail = serde_json::to_value(character).unwrap_or_default();
+                        if let Err(e) = store.record_accounting(uid, at, "character", &detail) {
+                            warn!(%e, uid, "couldn't keep the accounting line for a character");
+                        }
+                    }
+                }
+                CaptureEvent::MaterialsChanged(materials) => {
+                    debug!(uid, count = materials.len(), "the warp service was told which materials changed");
+                    let store = self.store.lock().await;
+                    let at = Timestamp::now();
+                    for material in &materials {
+                        let detail = serde_json::to_value(material).unwrap_or_default();
+                        if let Err(e) = store.record_accounting(uid, at, "material", &detail) {
+                            warn!(%e, uid, "couldn't keep the accounting line for a material");
+                        }
                     }
                 }
                 _ => {}
@@ -2441,6 +2543,233 @@ mod tests {
         assert_eq!(held.trailblazer, Some("Caelus".to_owned()));
         assert_eq!(held.trailblazer_id, Some(8001));
         assert!(held.last_export.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_kept_warp_carries_its_accounting_line() {
+        const UID: u32 = 801234567;
+        let store = Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap()));
+        let mut worker = Worker::new(store.clone(), Arc::new(|_| {}), broadcast::channel(EVENTS_KEPT).0, no_sync_errors());
+        let request = fribbels::Pull {
+            gacha_id: 1001,
+            request_no: Some(1),
+            captured_at: crate::warps::from_second(1_700_000_000),
+            banner: None,
+            items: vec![
+                fribbels::PulledItem {
+                    item_id: 1006,
+                    rarity: Some(3),
+                },
+                fribbels::PulledItem {
+                    item_id: 1001,
+                    rarity: Some(4),
+                },
+            ],
+        };
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::Pulled(request.clone()),
+                live: false,
+            }))
+            .await;
+
+        let lines = store.lock().await.accounting(UID, None, None, None).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].kind, "pull");
+        // The line is timed when the capture saw the pull, and says what the batch was
+        assert_eq!(lines[0].time, crate::warps::from_second(1_700_000_000));
+        assert_eq!(lines[0].detail, serde_json::json!({"gacha_id": 1001, "num": 2, "request_no": 1}));
+
+        // The same request again is a repeat, not a change: it keeps no second line
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::Pulled(request),
+                live: false,
+            }))
+            .await;
+        assert_eq!(store.lock().await.accounting(UID, None, None, None).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn both_currencies_carry_a_line_whenever_the_capture_says_them() {
+        const UID: u32 = 801234567;
+        let store = Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap()));
+        let mut worker = Worker::new(store.clone(), Arc::new(|_| {}), broadcast::channel(EVENTS_KEPT).0, no_sync_errors());
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::FundsChanged(GachaFunds {
+                    stellar_jade: 1600,
+                    oneric_shards: 30,
+                }),
+                live: false,
+            }))
+            .await;
+
+        // Each currency keeps its balance as it now stands; the delta is read off the rows
+        // around them, so no line says what moved
+        let lines = store.lock().await.accounting(UID, None, None, None).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].kind, "currency");
+        assert_eq!(lines[0].detail, serde_json::json!({"name": "stellar jade", "balance": 1600}));
+        assert_eq!(lines[1].detail, serde_json::json!({"name": "oneiric shard", "balance": 30}));
+
+        // The accounts table still keeps the balance as it always did
+        let state = store.lock().await.export_state(UID).unwrap().expect("the account stands");
+        assert_eq!(
+            state.funds,
+            Some(GachaFunds {
+                stellar_jade: 1600,
+                oneric_shards: 30
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn what_the_export_seeds_stays_whole_through_what_the_account_loses() {
+        const UID: u32 = 801234567;
+        let store = Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap()));
+        let mut worker = Worker::new(store.clone(), Arc::new(|_| {}), broadcast::channel(EVENTS_KEPT).0, no_sync_errors());
+        let relic = fribbels::Relic {
+            _uid: 7,
+            substats: vec![fribbels::Substat {
+                key: "ATK%".into(),
+                value: 5.4,
+                count: 1,
+                step: 0,
+            }],
+            ..Default::default()
+        };
+        let light_cone = fribbels::LightCone {
+            _uid: 9,
+            ..Default::default()
+        };
+        let export = fribbels::Export {
+            source: "reliquary_archiver",
+            build: "test",
+            version: 4,
+            metadata: fribbels::Metadata {
+                uid: Some(UID),
+                trailblazer: None,
+            },
+            gacha: GachaFunds::default(),
+            materials: vec![],
+            light_cones: vec![light_cone.clone()],
+            relics: vec![relic.clone()],
+            characters: vec![],
+            recon_relics: vec![],
+            trailblazer_id: None,
+        };
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::Initialized(export),
+                live: false,
+            }))
+            .await;
+
+        // The export seeds both held-items tables, the whole item and all
+        let held = store.lock().await.held_relics(UID).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(!held[0].1);
+        let stored: serde_json::Value = serde_json::from_str(&held[0].0).unwrap();
+        // The relic's id a string, as the export serializes it
+        assert_eq!(stored["_uid"], serde_json::json!("7"));
+        assert_eq!(
+            stored["substats"],
+            serde_json::json!([{"key": "ATK%", "value": 5.4, "count": 1, "step": 0}])
+        );
+        let cones = store.lock().await.held_light_cones(UID).unwrap();
+        assert_eq!(cones.len(), 1);
+        assert!(!cones[0].1);
+
+        // The account loses them: the held rows stay, flagged and still whole, and the
+        // accounting says by their ids which went
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::RelicsDeleted(vec![7]),
+                live: false,
+            }))
+            .await;
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::LightConesDeleted(vec![9]),
+                live: false,
+            }))
+            .await;
+        let held = store.lock().await.held_relics(UID).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].1);
+        let cones = store.lock().await.held_light_cones(UID).unwrap();
+        assert_eq!(cones.len(), 1);
+        assert!(cones[0].1);
+        let lines = store.lock().await.accounting(UID, None, None, None).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].detail, serde_json::json!({"id": 7}));
+        assert_eq!(lines[1].kind, "light cone");
+        assert_eq!(lines[1].detail, serde_json::json!({"id": 9}));
+
+        // Seen again, they're the account's once more — the changed lines upsert the held rows
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::RelicsChanged(vec![relic]),
+                live: false,
+            }))
+            .await;
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::LightConesChanged(vec![light_cone]),
+                live: false,
+            }))
+            .await;
+        assert!(!store.lock().await.held_relics(UID).unwrap()[0].1);
+        assert!(!store.lock().await.held_light_cones(UID).unwrap()[0].1);
+    }
+
+    #[tokio::test]
+    async fn a_changed_character_or_material_carries_its_whole_self() {
+        const UID: u32 = 801234567;
+        let store = Arc::new(tokio::sync::Mutex::new(Store::open_in_memory().unwrap()));
+        let mut worker = Worker::new(store.clone(), Arc::new(|_| {}), broadcast::channel(EVENTS_KEPT).0, no_sync_errors());
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::CharactersChanged(vec![fribbels::Character {
+                    id: 8001,
+                    name: "The Trailblazer".into(),
+                    ..Default::default()
+                }]),
+                live: false,
+            }))
+            .await;
+        worker
+            .handle(Command::Capture(Captured {
+                uid: UID,
+                event: CaptureEvent::MaterialsChanged(vec![Material {
+                    id: 1,
+                    name: "Credit".into(),
+                    count: 300,
+                    ..Default::default()
+                }]),
+                live: false,
+            }))
+            .await;
+
+        let lines = store.lock().await.accounting(UID, None, None, None).unwrap();
+        assert_eq!(lines.len(), 2);
+        // The whole item, as the export serializes it — its id a string, as DisplayFromStr says
+        assert_eq!(lines[0].kind, "character");
+        assert_eq!(lines[0].detail["id"], serde_json::json!("8001"));
+        assert_eq!(lines[0].detail["name"], serde_json::json!("The Trailblazer"));
+        assert_eq!(lines[1].kind, "material");
+        assert_eq!(lines[1].detail["id"], serde_json::json!("1"));
+        assert_eq!(lines[1].detail["count"], serde_json::json!(300));
     }
 
     #[tokio::test]

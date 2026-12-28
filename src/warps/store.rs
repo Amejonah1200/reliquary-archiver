@@ -1179,6 +1179,25 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Everything the held-items tables keep of an account's relics, lost ones included: each
+    /// relic's whole self as JSON, and whether the account has flagged it lost. What a later
+    /// export reads to rebuild what the account holds or has lost
+    pub fn held_relics(&self, uid: u32) -> rusqlite::Result<Vec<(String, bool)>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT data, deleted != 0 FROM relics WHERE uid = ?1 ORDER BY relic_id")?;
+        statement.query_map([uid], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+    }
+
+    /// Everything the held-items tables keep of an account's light cones, lost ones included, the
+    /// same way the relics' are kept
+    pub fn held_light_cones(&self, uid: u32) -> rusqlite::Result<Vec<(String, bool)>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT data, deleted != 0 FROM light_cones WHERE uid = ?1 ORDER BY light_cone_id")?;
+        statement.query_map([uid], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+    }
 }
 
 fn place_str(place: Place) -> &'static str {
