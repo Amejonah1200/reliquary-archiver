@@ -235,7 +235,7 @@ pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
 pub fn preloaded(uid: u32, state: &ExportState) {
     if let Some(funds) = state.funds {
         currency(Some(uid), "stellar jade", funds.stellar_jade, None);
-        currency(Some(uid), "oneeric shard", funds.oneric_shards, None);
+        currency(Some(uid), "oneiric shard", funds.oneric_shards, None);
     }
     if let Some(num) = state.relics {
         holdings(Some(uid), "relics", num);
@@ -427,7 +427,7 @@ mod tests {
 
         let report = counted(|| preloaded(602857786, &saved));
         assert!(report.contains("reliquary_currency_balance{currency=\"stellar jade\",uid=\"602857786\"} 1200"));
-        assert!(report.contains("reliquary_currency_balance{currency=\"oneeric shard\",uid=\"602857786\"} 30"));
+        assert!(report.contains("reliquary_currency_balance{currency=\"oneiric shard\",uid=\"602857786\"} 30"));
         // Credits are materials now, so the state's saved balance isn't counted as a currency
         assert!(!report.contains("currency=\"Credit\""));
         assert!(report.contains("reliquary_holdings{kind=\"relics\",uid=\"602857786\"} 7"));

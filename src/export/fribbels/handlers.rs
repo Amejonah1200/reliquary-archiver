@@ -39,7 +39,7 @@ impl OptimizerExporter {
         self.gacha.stellar_jade = login.basic_info.stellar_jade_count;
         // Nothing was known of the account's balances before its login, so there is no change to name
         tracking::currency(self.uid, "stellar jade", self.gacha.stellar_jade, None);
-        tracking::currency(self.uid, "oneeric shard", self.gacha.oneric_shards, None);
+        tracking::currency(self.uid, "oneiric shard", self.gacha.oneric_shards, None);
 
         CaptureEvent::AccountInfo(AccountInfo {
             nickname: login.basic_info.nickname.clone(),
@@ -255,7 +255,7 @@ impl OptimizerExporter {
             );
             tracking::currency(
                 self.uid,
-                "oneeric shard",
+                "oneiric shard",
                 self.gacha.oneric_shards,
                 Some(self.gacha.oneric_shards as i64 - before.oneric_shards as i64),
             );
