@@ -212,15 +212,11 @@ pub fn holdings(uid: Option<u32>, what: &'static str, num: usize) {
 /// The account's whole bag of materials, one gauge per stack. The packet that first shows the bag is
 /// counted like any other, so the exposition says what the account holds from the first inventory it
 /// saw rather than only what later moved. Relics and light cones are left out: each of those is an
-/// individual thing with its own affixes and level, so they are counted by kind, and Credits are the
-/// account's money even though the game sends them in the bag, which is why they are a balance instead
+/// individual thing with its own affixes and level, so they are counted by kind. Credits ride in the
+/// bag and are counted with it, as materials like every other stack
 pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
-    debug!(
-        uid = account(uid),
-        stacks = materials.iter().filter(|material| !material.is_credit()).count(),
-        "counting the account's material bag"
-    );
-    for material in materials.iter().filter(|material| !material.is_credit()) {
+    debug!(uid = account(uid), stacks = materials.len(), "counting the account's material bag");
+    for material in materials {
         metrics::gauge!(
             names::MATERIAL_COUNT,
             "uid" => account(uid),
@@ -233,16 +229,13 @@ pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
 
 /// What the last run left of an account, counted before this run captures anything, so the exposition
 /// starts where the account last stood rather than showing nothing until its login arrives. Nothing
-/// this run moved these balances, so they are recorded as balances first seen
+/// this run moved these balances, so they are recorded as balances first seen. The bag's stacks —
+/// Credits included — ride in with the first inventory the capture sees, since the state keeps counts
+/// rather than the stacks themselves
 pub fn preloaded(uid: u32, state: &ExportState) {
     if let Some(funds) = state.funds {
         currency(Some(uid), "stellar jade", funds.stellar_jade, None);
         currency(Some(uid), "oneeric shard", funds.oneric_shards, None);
-    }
-    // Credits ride in the bag of materials but are the account's money, so they count as currency,
-    // as the capture counts them
-    if let Some(credit) = state.credit {
-        currency(Some(uid), "Credit", credit, None);
     }
     if let Some(num) = state.relics {
         holdings(Some(uid), "relics", num);
@@ -335,13 +328,13 @@ mod tests {
         let report = counted(|| {
             currency(Some(602857786), "stellar jade", 1_200, Some(-2_000));
             currency(Some(602857786), "stellar jade", 1_500, Some(300));
-            currency(Some(602857786), "Credit", 30_000, None);
+            currency(Some(602857786), "oneiric shard", 30_000, None);
         });
         assert!(report.contains("reliquary_currency_balance{currency=\"stellar jade\",uid=\"602857786\"} 1500"));
         assert!(report.contains("reliquary_currency_moves_total{currency=\"stellar jade\",direction=\"spent\",uid=\"602857786\"} 2000"));
         assert!(report.contains("reliquary_currency_moves_total{currency=\"stellar jade\",direction=\"gained\",uid=\"602857786\"} 300"));
         // A balance first seen has nothing that moved it
-        assert!(!report.contains("currency=\"Credit\",direction"));
+        assert!(!report.contains("currency=\"oneiric shard\",direction"));
     }
 
     #[test]
@@ -370,7 +363,7 @@ mod tests {
                     count: 0,
                     expire_time: None,
                 },
-                // The bag carries the account's money among its stacks
+                // Credits ride in the bag and are counted with it, as materials
                 Material {
                     id: 2,
                     name: "Credit".into(),
@@ -382,8 +375,8 @@ mod tests {
         assert!(report.contains("reliquary_material_count{id=\"1106\",name=\"Relic Remains\",uid=\"602857786\"} 1240"));
         // A stack the account has none of is still part of its inventory
         assert!(report.contains("reliquary_material_count{id=\"1202\",name=\"Destroyed Ruin\",uid=\"602857786\"} 0"));
-        // Credits are counted as currency, not as a stack of the bag
-        assert!(!report.contains("reliquary_material_count{name=\"Credit\""));
+        // Credits are materials like the rest of the bag, counted at the number the account holds
+        assert!(report.contains("reliquary_material_count{id=\"2\",name=\"Credit\",uid=\"602857786\"} 30000"));
         // Nothing knows the account yet, so its bag isn't left uncounted
         assert!(
             counted(|| material_inventory(None, &[Material {
@@ -435,8 +428,8 @@ mod tests {
         let report = counted(|| preloaded(602857786, &saved));
         assert!(report.contains("reliquary_currency_balance{currency=\"stellar jade\",uid=\"602857786\"} 1200"));
         assert!(report.contains("reliquary_currency_balance{currency=\"oneeric shard\",uid=\"602857786\"} 30"));
-        // Credits are the account's money even though the export keeps them among its materials
-        assert!(report.contains("reliquary_currency_balance{currency=\"Credit\",uid=\"602857786\"} 30000"));
+        // Credits are materials now, so the state's saved balance isn't counted as a currency
+        assert!(!report.contains("currency=\"Credit\""));
         assert!(report.contains("reliquary_holdings{kind=\"relics\",uid=\"602857786\"} 7"));
         assert!(report.contains("reliquary_holdings{kind=\"light cones\",uid=\"602857786\"} 2"));
         assert!(report.contains("reliquary_holdings{kind=\"materials\",uid=\"602857786\"} 4"));

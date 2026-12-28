@@ -143,7 +143,7 @@ pub fn holdings(uid: Option<u32>, what: &'static str, num: usize) {
 /// The account's whole bag of materials, every stack at the number it now holds. It goes to `/metrics`
 /// in the packet that first shows the bag too, so the exposition is the inventory rather than only what
 /// later moved; the lines stay per-kind, since naming every stack a login brings is not accounting for
-/// a change. Credits are left out: they are the account's money, counted as currency
+/// a change
 pub fn material_inventory(uid: Option<u32>, materials: &[Material]) {
     debug!(
         uid = uid,
@@ -316,7 +316,7 @@ mod tests {
         Tracking::set(mode);
         tracing::subscriber::with_default(tracing_subscriber::Registry::default().with(subscriber), || {
             pulls(Some(602857786), 2142, 10, Some(1280));
-            currency(Some(602857786), "Credit", 30_000, Some(-2_000));
+            currency(Some(602857786), "oneiric shard", 30_000, Some(-2_000));
             currency(Some(602857786), "stellar jade", 1_200, None);
             pull_recorded(602857786, 2142, 10, 1280);
             pulls_merged(602857786, "history", 3, 10, 1283);

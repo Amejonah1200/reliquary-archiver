@@ -151,8 +151,8 @@ pub struct Material {
 }
 
 impl Material {
-    /// Whether the stack is the account's money. It rides in the bag of materials but is accounted
-    /// for as currency, as `Credit`
+    /// Whether the stack is the account's money. The bag carries it among the materials, and the
+    /// database keeps its count apart, as the state's `credit`
     pub fn is_credit(&self) -> bool {
         self.name == "Credit"
     }
