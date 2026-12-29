@@ -6,13 +6,13 @@ use std::sync::Arc;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
-#[cfg(feature = "warps")]
+#[cfg(all(feature = "warps", feature = "server"))]
 use axum::routing::{post, put};
 use axum::{Extension, Json, Router};
 // The dynamic server's command stream, which only the GUI drives
 #[cfg(feature = "gui")]
 use futures::stream::StreamExt;
-#[cfg(feature = "metrics")]
+#[cfg(all(feature = "metrics", feature = "server"))]
 use reliquary_archiver::metrics;
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
@@ -25,17 +25,19 @@ use crate::accounts::{Captured, SharedManager};
 #[cfg(feature = "warps")]
 use crate::warps::service::WarpService;
 
-#[cfg(feature = "warps")]
+// The API's handler modules ride the `server` feature: without it, the server answers only the
+// liveness `/` and the websocket `/ws` that `stream` carries
+#[cfg(all(feature = "warps", feature = "server"))]
 mod accounting;
-#[cfg(feature = "warps")]
+#[cfg(all(feature = "warps", feature = "server"))]
 mod accounts;
-#[cfg(feature = "art")]
+#[cfg(all(feature = "art", feature = "server"))]
 mod art;
-#[cfg(feature = "warps")]
+#[cfg(all(feature = "warps", feature = "server"))]
 mod banners;
-#[cfg(feature = "warps")]
+#[cfg(all(feature = "warps", feature = "server"))]
 mod gacha;
-#[cfg(all(test, feature = "warps"))]
+#[cfg(all(test, feature = "warps", feature = "server"))]
 mod testkit;
 mod ws;
 
@@ -110,7 +112,9 @@ struct ServerState {
     started: std::time::Instant,
     /// Who keeps the warp history, when the capture is keeping it. A watch, because the GUI's
     /// server starts before the database has opened: whoever needs it waits for it to be there.
-    /// Commands are queued by the service itself, so nothing here holds a lock while it waits
+    /// Commands are queued by the service itself, so nothing here holds a lock while it waits.
+    /// The websocket's history events read it too, so it rides `warps` alone, not the API's
+    /// `server`
     #[cfg(feature = "warps")]
     warps: watch::Receiver<Option<Arc<WarpService>>>,
 }
@@ -228,10 +232,10 @@ async fn serve(port: u16, state: &Arc<ServerState>, cors_origins: &[String]) -> 
 
     let service = Router::new().route("/", get(liveness_handler));
     // The counted metrics as Prometheus text, while the build counts them
-    #[cfg(feature = "metrics")]
+    #[cfg(all(feature = "metrics", feature = "server"))]
     let service = service.route("/metrics", get(metrics_handler));
     // The accounts' endpoints, while the build keeps warp histories
-    #[cfg(feature = "warps")]
+    #[cfg(all(feature = "warps", feature = "server"))]
     let service = service
         .route("/accounts", get(accounts::accounts_handler))
         .route("/accounts/{uid}", get(accounts::account_handler))
@@ -249,7 +253,7 @@ async fn serve(port: u16, state: &Arc<ServerState>, cors_origins: &[String]) -> 
         .route("/info/banners", get(banners::banners_handler))
         .route("/info/banners/{id}", get(banners::banner_handler));
     // The art's routes, while the build serves hsr-warp-art's files through it
-    #[cfg(feature = "art")]
+    #[cfg(all(feature = "art", feature = "server"))]
     let service = service
         .route("/info/banners/{id}/art", get(art::banner_art_handler))
         .route("/info/art/{*file}", get(art::art_file_handler))
@@ -315,6 +319,8 @@ struct LivenessFeatures {
     warps: bool,
     art: bool,
     metrics: bool,
+    /// The HTTP API's routes — everything but the liveness `/` and the websocket `/ws`
+    server: bool,
     /// The capture the server rides on: this module only exists with it, so it's always true
     stream: bool,
 }
@@ -329,6 +335,7 @@ async fn liveness_handler(Extension(state): Extension<Arc<ServerState>>) -> axum
             warps: cfg!(feature = "warps"),
             art: cfg!(feature = "art"),
             metrics: cfg!(feature = "metrics"),
+            server: cfg!(feature = "server"),
             stream: true,
         },
     })
@@ -337,7 +344,7 @@ async fn liveness_handler(Extension(state): Extension<Arc<ServerState>>) -> axum
 
 /// Everything counted so far, in the text format Prometheus scrapes. The route is only there when
 /// the `metrics` feature is built in, since without it nothing is counted to serve.
-#[cfg(feature = "metrics")]
+#[cfg(all(feature = "metrics", feature = "server"))]
 async fn metrics_handler() -> axum::http::Response<String> {
     axum::http::Response::builder()
         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
@@ -345,7 +352,7 @@ async fn metrics_handler() -> axum::http::Response<String> {
         .unwrap()
 }
 
-#[cfg(all(test, feature = "warps"))]
+#[cfg(all(test, feature = "warps", feature = "server"))]
 mod tests {
     use super::*;
     use crate::serve::testkit::{fetch, test_server};
@@ -390,6 +397,7 @@ mod tests {
         assert_eq!(body["features"]["warps"], serde_json::json!(cfg!(feature = "warps")));
         assert_eq!(body["features"]["art"], serde_json::json!(cfg!(feature = "art")));
         assert_eq!(body["features"]["metrics"], serde_json::json!(cfg!(feature = "metrics")));
+        assert_eq!(body["features"]["server"], serde_json::json!(cfg!(feature = "server")));
         assert_eq!(body["features"]["stream"], serde_json::json!(true));
 
         stop.abort();
