@@ -47,6 +47,7 @@ for clients whose `accept-encoding` accepts gzip or deflate.
 | `GET /accounts/{uid}` | `warps` | one account's profile |
 | `GET /accounts/{uid}/export` | `warps` | the fribbels export, made on demand |
 | `GET /accounts/{uid}/inventory` | `warps` | the account's whole material bag |
+| `GET /accounts/{uid}/accounting` | `warps` | the account's accounting — what changed, when, and what moved it |
 | `GET /accounts/{uid}/gacha` | `warps` | how the warps stand, what the record says, and what they're bought with |
 | `PUT /accounts/{uid}/gacha/corrections` | `warps` | correct the record; answers the new standing |
 | `GET /accounts/{uid}/gacha/pulls` | `warps` | the pull record, as JSON, CSV or a UIGF archive |
@@ -179,6 +180,57 @@ The query narrows, and `400`s for an `items` value that isn't ids:
 
 The bag is bare ids and counts, so filtering by name, rarity or kind is the client's — it
 resolves those from the game data it bundles.
+
+### `GET /accounts/{uid}/accounting`
+
+The account's accounting: the record of what changed and when, kept whether `--log-tracking`
+asked for it or not — a pull, a currency's new balance, a relic or light cone the account lost, a
+character or material that changed. The changes come oldest first. An account nothing has changed
+of answers with an empty list, like `/gacha` never `404`s.
+
+```json
+[
+  {
+    "time": "2023-11-14T22:13:20Z",
+    "kind": "currency",
+    "detail": { "name": "stellar jade", "balance": 4000 },
+    "delta": null
+  },
+  {
+    "time": "2023-11-14T22:14:20Z",
+    "kind": "pull",
+    "detail": { "gacha_id": 2142, "num": 10, "request_no": 12 },
+    "delta": null
+  },
+  {
+    "time": "2023-11-14T22:15:20Z",
+    "kind": "currency",
+    "detail": { "name": "stellar jade", "balance": 2400 },
+    "delta": -1600
+  }
+]
+```
+
+- `time` is an RFC 3339 time in UTC, as the pulls' are.
+- `kind` is what changed: `pull`, `currency`, `relic`, `light cone`, `character` or `material`.
+- `detail` is the change itself, as JSON — a pull's `gacha_id`, `num` and `request_no`; a
+  currency's `name` and `balance`; a lost relic's or light cone's `id`; a character's or
+  material's whole self, as `/export` serializes it.
+- `delta` is, for a currency line, what moved it: this balance minus the one before it. `null` for
+  the first line of a currency and for every other kind. The delta is read off the account's lines
+  around the one, so it doesn't change with what the query narrows.
+
+The query narrows, and `400`s for a `since` that isn't a time or a `kind` that isn't one of the
+six:
+
+| Parameter | Narrows by |
+|---|---|
+| `since` | changes from this time on, as RFC 3339 or Unix seconds |
+| `kind` | changes of this kind |
+| `limit` | at most this many, the oldest first |
+
+A lost relic or light cone stays in the database whole, flagged, so a later export can still
+rebuild what the account lost — its accounting line only marks which one went.
 
 ## Gacha
 
