@@ -217,9 +217,7 @@ async fn holdings(state: &ServerState, uid: u32) -> Result<Option<Holdings>, Hol
     let manager = state.manager.clone();
     let live = tokio::task::spawn_blocking(move || {
         let manager = manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(exporter) = manager.account_exporter(uid).filter(|exporter| exporter.is_initialized()) else {
-            return None;
-        };
+        let exporter = manager.account_exporter(uid).filter(|exporter| exporter.is_initialized())?;
         Some(Holdings {
             funds: exporter.gacha_funds(),
             materials: exporter.materials().values().cloned().collect(),

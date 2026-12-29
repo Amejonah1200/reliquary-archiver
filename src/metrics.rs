@@ -14,6 +14,8 @@
 //! ([`preloaded`]), so the exposition says where an account last stood rather than nothing until it
 //! logs in again.
 
+use std::num::NonZeroI64;
+
 use tracing::debug;
 
 use crate::export::fribbels::{ExportState, Material};
@@ -194,10 +196,11 @@ pub fn pulled_item(uid: Option<u32>, gacha_id: u32, item_id: u32, rarity: Option
 
 /// The account's balance of `currency` is now `num`. `delta` is what moved it, counted as gained or
 /// spent; a balance first seen has nothing that moved it, so only the balance is recorded.
-pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Option<i64>) {
+pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Option<NonZeroI64>) {
     debug!(uid = account(uid), currency, num, delta, "counting a currency balance");
     metrics::gauge!(names::CURRENCY_BALANCE, "uid" => account(uid), "currency" => currency).set(num as f64);
     if let Some(delta) = delta {
+        let delta = delta.get();
         let direction = if delta < 0 { "spent" } else { "gained" };
         metrics::counter!(names::CURRENCY_MOVES_TOTAL, "uid" => account(uid), "currency" => currency, "direction" => direction)
             .increment(delta.unsigned_abs());
@@ -326,8 +329,8 @@ mod tests {
     #[test]
     fn currency_counts_a_balance_and_which_way_it_moved() {
         let report = counted(|| {
-            currency(Some(602857786), "stellar jade", 1_200, Some(-2_000));
-            currency(Some(602857786), "stellar jade", 1_500, Some(300));
+            currency(Some(602857786), "stellar jade", 1_200, Some(NonZeroI64::new(-2_000).unwrap()));
+            currency(Some(602857786), "stellar jade", 1_500, Some(NonZeroI64::new(300).unwrap()));
             currency(Some(602857786), "oneiric shard", 30_000, None);
         });
         assert!(report.contains("reliquary_currency_balance{currency=\"stellar jade\",uid=\"602857786\"} 1500"));
