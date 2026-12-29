@@ -24,11 +24,17 @@ use tracing::instrument;
 #[cfg(all(windows, feature = "pktmon"))]
 pub mod pktmon;
 
-#[cfg(feature = "pcap")]
+#[cfg(feature = "pcap-parser")]
+pub mod pcap_file;
+
+#[cfg(any(feature = "pcap", feature = "pcap-parser"))]
 pub mod pipe;
 
 #[cfg(feature = "pcap")]
 pub mod pcap;
+
+#[cfg(feature = "tzsp")]
+pub mod tzsp;
 
 /// The UDP ports the game talks to its servers on
 const GAME_PORTS: (u16, u16) = (23301, 23302);
@@ -60,6 +66,16 @@ impl Error for CaptureError {
         match self {
             CaptureError::Device(e) | CaptureError::Filter(e) | CaptureError::Capture(e) => Some(e.as_ref()),
         }
+    }
+}
+
+// Only the tzsp listener turns socket-setup failures into device errors, so
+// the constructor rides with the feature that uses it
+#[cfg(feature = "tzsp")]
+impl CaptureError {
+    #[inline]
+    pub fn device<E: Error + Send + Sync + 'static>(err: E) -> CaptureError {
+        CaptureError::Device(BoxError::from(err))
     }
 }
 
@@ -96,6 +112,12 @@ pub enum Tap {
     /// pipe too), so it's only reopened when it ends if it's a named pipe a new writer can connect to
     #[cfg(feature = "pcap")]
     PcapPipe(PathBuf),
+    /// Read pcap data as it's written to a pipe or fifo, without libpcap
+    #[cfg(feature = "pcap-parser")]
+    PcaparsePipe(PathBuf),
+    /// Listen for TZSP-encapsulated traffic mirrored from a port
+    #[cfg(feature = "tzsp")]
+    Tzsp { bind_address: String, port: u16 },
 }
 
 /// A recorded capture, read once from start to end
@@ -107,6 +129,9 @@ pub enum Replay {
     /// A recorded .etl file
     #[cfg(feature = "pktmon")]
     Etl(PathBuf),
+    /// A recorded .pcap or .pcapng file, read without libpcap
+    #[cfg(feature = "pcap-parser")]
+    Pcaparse(PathBuf),
 }
 
 /// Describes where packets should be read from
@@ -121,6 +146,25 @@ impl SourceSpec {
     /// Whether the source keeps delivering packets until it's stopped
     pub fn is_tap(&self) -> bool {
         matches!(self, SourceSpec::Taps(_))
+    }
+
+    /// Whether a source that delivers something it can't parse should be ignored from then on.
+    ///
+    /// Only worth doing when there are other sources to carry on with: capture devices are several,
+    /// and one of them mangling packets doesn't stop the rest. A source that carries everything,
+    /// like a pipe or a TZSP listener, is one source, so ignoring it would end the capture. A
+    /// recording is read as it was written, and skipping a packet it can't parse is enough.
+    pub fn poisons_sources(&self) -> bool {
+        match self {
+            SourceSpec::Taps(taps) => taps.iter().all(|tap| match tap {
+                #[cfg(feature = "pcap")]
+                Tap::Pcap => true,
+                #[cfg(feature = "pktmon")]
+                Tap::Pktmon => true,
+                _ => false,
+            }),
+            SourceSpec::Replay(_) => false,
+        }
     }
 
     /// Start reading packets from the source
@@ -158,7 +202,7 @@ enum TapEvent {
 impl Tap {
     /// Every way to capture from the network devices that's built in and can run
     pub fn available() -> Vec<Self> {
-        let built_in = [
+        let built_in: Vec<Tap> = vec![
             #[cfg(feature = "pcap")]
             Tap::Pcap,
             #[cfg(feature = "pktmon")]
@@ -183,6 +227,10 @@ impl Tap {
             Tap::Pcap | Tap::PcapPipe(_) => true,
             #[cfg(feature = "pktmon")]
             Tap::Pktmon => crate::elevation::is_admin(),
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(_) => true,
+            #[cfg(feature = "tzsp")]
+            Tap::Tzsp { .. } => true,
         }
     }
 
@@ -195,6 +243,10 @@ impl Tap {
             Tap::Pktmon => "pktmon",
             #[cfg(feature = "pcap")]
             Tap::PcapPipe(_) => "the pipe",
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(_) => "the pcaparse pipe",
+            #[cfg(feature = "tzsp")]
+            Tap::Tzsp { .. } => "tzsp",
         }
     }
 
@@ -255,6 +307,12 @@ impl Tap {
             // Opening a named pipe waits for the next writer, so there's no need to hold off
             #[cfg(feature = "pcap")]
             Tap::PcapPipe(path) => pipe::is_named_pipe(path).then_some(Duration::ZERO),
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(_) => None,
+            // A listener that ends has nothing to reopen for, but a socket that stops reading is
+            // worth binding again: the mirroring keeps sending whatever it mirrored
+            #[cfg(feature = "tzsp")]
+            Tap::Tzsp { .. } => Some(Duration::from_secs(1)),
         }
     }
 
@@ -267,6 +325,10 @@ impl Tap {
             // libpcap reads a pipe as packets are written to it, and stdin for "-"
             #[cfg(feature = "pcap")]
             Tap::PcapPipe(path) => Box::new(pcap::PcapFileSource::new(path.clone())),
+            #[cfg(feature = "pcap-parser")]
+            Tap::PcaparsePipe(path) => Box::new(pcap_file::PcapFile::new(path.clone())),
+            #[cfg(feature = "tzsp")]
+            Tap::Tzsp { bind_address, port } => Box::new(tzsp::TzspSocket::new(bind_address.clone(), *port)),
         };
 
         source.open()
@@ -356,6 +418,8 @@ impl Replay {
             Replay::Pcap(path) => Box::new(pcap::PcapFileSource::new(path.clone())),
             #[cfg(feature = "pktmon")]
             Replay::Etl(path) => Box::new(pktmon::EtlFileSource::new(path.clone())),
+            #[cfg(feature = "pcap-parser")]
+            Replay::Pcaparse(path) => Box::new(pcap_file::PcapFile::new(path.clone())),
         };
 
         source.open()

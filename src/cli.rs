@@ -60,7 +60,29 @@ impl TryFrom<&Args> for SourceSpec {
             return Ok(Replay::Etl(path.clone()).into());
         }
 
-        Ok(SourceSpec::Taps(Tap::available()))
+        #[cfg(feature = "pcap-parser")]
+        if let Some(path) = &args.pcap_file_live {
+            // A pipe's packets arrive as they're written, so it's tapped rather than replayed
+            if crate::capture::pipe::is_pipe(path) {
+                return Ok(SourceSpec::Taps(vec![Tap::PcaparsePipe(path.clone())]));
+            }
+
+            return Ok(Replay::Pcaparse(path.clone()).into());
+        }
+
+        #[cfg(feature = "tzsp")]
+        if let Some(tzsp_address) = &args.tzsp_address {
+            return Ok(SourceSpec::Taps(vec![Tap::Tzsp {
+                bind_address: tzsp_address.clone(),
+                port: args.tzsp_port,
+            }]));
+        }
+
+        if cfg!(any(feature = "pcap", feature = "pktmon")) {
+            Ok(SourceSpec::Taps(Tap::available()))
+        } else {
+            Err("pcap-parser requires the --pcap-file-live option")
+        }
     }
 }
 
@@ -131,7 +153,9 @@ async fn capture(args: &Args, source: &SourceSpec, shutdown: &Shutdown) -> Optio
         )
     });
 
-    let mut session = CaptureSession::new(manager, true);
+    // Sources are dropped once they stop delivering readable packets, where other sources are
+    // reading as well: a capture that reads everything through one source can't afford that
+    let mut session = CaptureSession::new(manager, source.poisons_sources());
 
     'recv: loop {
         let packet = select! {

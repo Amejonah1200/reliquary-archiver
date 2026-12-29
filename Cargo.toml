@@ -41,6 +41,7 @@ reliquary = { git = "https://github.com/IceDynamix/reliquary", tag = "v26.0.0", 
 ] }
 tokio = { version = "1.44.2", features = ["full"] }
 tokio-stream = { version = "0.1.17", features = ["sync"] }
+tokio-util = { optional = true, version = "0.7.20", features = ["codec", "net", "compat"] }
 futures = { version = "0.3.31" }
 serde_with = "3.12.0"
 open = { version = "5.3.2", optional = true }
@@ -48,6 +49,9 @@ tracing-log = "0.2.0"
 axum = { optional = true, version = "0.8.3", features = ["ws", "tracing"] }
 # unreleased 3.0: sets immediate mode on Windows (rust-pcap/pcap#381) and reports a vanished interface as its own error
 pcap = { optional = true, git = "https://github.com/rust-pcap/pcap", rev = "f3476f62e45740e84595754386612f4e354d152a", features = ["capture-stream"] }
+pcaparse = { optional = true, git = "https://github.com/traceflight/pcaparse.git", rev = "f6d0e853d959a4243ad87605425f357cad2e417a", features = ["async-trait", "tokio", "tokio-byteorder"] }
+# Sets the TZSP listener's receive buffer, which tokio's UdpSocket has no way to set
+socket2 = { optional = true, version = "0.6" }
 # Rune from our fork (emmachase/rune, its `resize-overlay` branch): upstream `dev` at 0b316f333 plus
 # the resize overlay on Windows (anomalyco/rune#2113), large images that don't blink when the ones on
 # screen exceed the GPU resident limit (anomalyco/rune#11446), blurs that stay after 30 s of animation
@@ -347,6 +351,13 @@ stream = ["dep:axum"]
 # Keeps every warp in a database, synced with the game's history
 warps = ["dep:rusqlite", "dep:lz-str", "dep:reqwest", "dep:url", "dep:regex"]
 pcap = ["dep:pcap"]
+# Reads .pcap files in pure Rust, with no libpcap to build or install
+pcap-parser = ["dep:pcaparse"]
+# Listens for TZSP-encapsulated traffic mirrored from a port
+tzsp = [
+    "dep:socket2",
+    "dep:tokio-util"
+]
 pktmon = [
     "dep:pktmon",
     # windows dependencies necessary for admin detection and escalation
