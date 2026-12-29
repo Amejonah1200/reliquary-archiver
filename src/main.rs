@@ -8,6 +8,7 @@ use futures::FutureExt;
 use tracing::{debug, error, info};
 
 use crate::capture::SourceSpec;
+use crate::shutdown::Shutdown;
 
 #[cfg(feature = "stream")]
 mod websocket;
@@ -30,6 +31,7 @@ mod i18n;
 mod logging;
 mod merge;
 mod session;
+mod shutdown;
 mod stall;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod warps;
@@ -278,5 +280,5 @@ async fn run(args: Args) {
         return;
     }
 
-    cli::run(args, source_spec).await;
+    cli::run(args, source_spec, Shutdown::listening()).await;
 }
