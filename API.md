@@ -5,7 +5,8 @@ it knows of each — who plays it, what its bag holds, how its warps stand, what
 and the banner catalog.
 
 The server itself needs the `stream` feature (`--stream`, port `--websocket-port`, default
-`23313`). The account and warp routes need `warps`, the art routes need `art`. Browser pages may
+`23313`), and every route but the liveness `/` and the websocket `/ws` needs `server` — which
+implies `stream`. The account and warp routes need `warps`, the art routes need `art`. Browser pages may
 fetch from the origins `--cors-origin` lists (repeatable or comma separated, or
 `RELIQUARY_ARCHIVER_CORS_ORIGINS`); with none given, any origin is allowed. Answers are compressed
 for clients whose `accept-encoding` accepts gzip or deflate.
@@ -42,24 +43,24 @@ for clients whose `accept-encoding` accepts gzip or deflate.
 
 | Route | Feature | What it answers |
 |---|---|---|
-| `GET /` | | a liveness answer, as JSON |
-| `GET /accounts` | `warps` | every account the database holds anything of |
-| `GET /accounts/{uid}` | `warps` | one account's profile |
-| `GET /accounts/{uid}/export` | `warps` | the fribbels export, made on demand |
-| `GET /accounts/{uid}/inventory` | `warps` | the account's whole material bag |
-| `GET /accounts/{uid}/accounting` | `warps` | the account's accounting — what changed, when, and what moved it |
-| `GET /accounts/{uid}/gacha` | `warps` | how the warps stand, what the record says, and what they're bought with |
-| `PUT /accounts/{uid}/gacha/corrections` | `warps` | correct the record; answers the new standing |
-| `GET /accounts/{uid}/gacha/pulls` | `warps` | the pull record, as JSON, CSV or a UIGF archive |
-| `POST /accounts/{uid}/gacha/pulls` | `warps` | import a CSV or Star Rail Station backup |
-| `GET /accounts/{uid}/status` | `warps` | the archiver's own sync machinery |
-| `POST /accounts/{uid}/status/sync` | `warps` | fetch the history now |
-| `GET /info/banners` | `warps` | every banner the database knows |
-| `GET /info/banners/{id}` | `warps` | one banner |
-| `GET /info/banners/{id}/art` | `art` | a banner's art layout, linked at its source |
-| `GET /info/art/{*file}` | `art` | an art file, as a redirect to its source — or, asked, cached and served |
-| `GET /info/art/items/{item}` | `art` | an item's icon, as a redirect to its source |
-| `GET /ws` | | the live capture's events, and the history's |
+| `GET /` | `stream` | a liveness answer, as JSON |
+| `GET /accounts` | `server`, `warps` | every account the database holds anything of |
+| `GET /accounts/{uid}` | `server`, `warps` | one account's profile |
+| `GET /accounts/{uid}/export` | `server`, `warps` | the fribbels export, made on demand |
+| `GET /accounts/{uid}/inventory` | `server`, `warps` | the account's whole material bag |
+| `GET /accounts/{uid}/accounting` | `server`, `warps` | the account's accounting — what changed, when, and what moved it |
+| `GET /accounts/{uid}/gacha` | `server`, `warps` | how the warps stand, what the record says, and what they're bought with |
+| `PUT /accounts/{uid}/gacha/corrections` | `server`, `warps` | correct the record; answers the new standing |
+| `GET /accounts/{uid}/gacha/pulls` | `server`, `warps` | the pull record, as JSON, CSV or a UIGF archive |
+| `POST /accounts/{uid}/gacha/pulls` | `server`, `warps` | import a CSV or Star Rail Station backup |
+| `GET /accounts/{uid}/status` | `server`, `warps` | the archiver's own sync machinery |
+| `POST /accounts/{uid}/status/sync` | `server`, `warps` | fetch the history now |
+| `GET /info/banners` | `server`, `warps` | every banner the database knows |
+| `GET /info/banners/{id}` | `server`, `warps` | one banner |
+| `GET /info/banners/{id}/art` | `server`, `art` | a banner's art layout, linked at its source |
+| `GET /info/art/{*file}` | `server`, `art` | an art file, as a redirect to its source — or, asked, cached and served |
+| `GET /info/art/items/{item}` | `server`, `art` | an item's icon, as a redirect to its source |
+| `GET /ws` | `stream` | the live capture's events, and the history's |
 
 ## Liveness
 
@@ -72,7 +73,7 @@ A liveness answer, as JSON:
   "status": "ok",
   "version": "0.21.0",
   "uptime_seconds": 3600,
-  "features": { "warps": true, "art": true, "stream": true }
+  "features": { "warps": true, "art": true, "metrics": true, "server": true, "stream": true }
 }
 ```
 
@@ -80,9 +81,10 @@ A liveness answer, as JSON:
 - `version` is the archiver's own version.
 - `uptime_seconds` is how long the server has been up.
 - `features` says which halves this build compiled in, so a client knows which routes can answer:
-  `warps` (the account and warp routes), `art` (the banner art and the items' icons), and `stream`
-  (the capture the server rides on — always true here, since the server module itself is behind
-  `stream`).
+  `warps` (the account and warp routes), `art` (the banner art and the items' icons), `metrics`
+  (the counted Prometheus text), `server` (the HTTP API — every route but `/` and `/ws`), and
+  `stream` (the capture the server rides on — always true here, since the server module itself is
+  behind `stream`).
 
 ## Accounts
 
