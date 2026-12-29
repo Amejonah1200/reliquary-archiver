@@ -23,7 +23,9 @@ use crate::warps::service::{Command as WarpCommand, WarpService};
 
 pub async fn run(args: Args, source: SourceSpec) {
     match capture(&args, &source).await {
-        Some(export) => write_output(args.output, &export),
+        Some(export) if !args.no_export => write_output(args.output, &export),
+        // --no-export: the capture ran, its export is not written
+        Some(_) => info!("--no-export given, skipped writing output"),
         None => warn!("skipped writing output"),
     }
 
@@ -162,7 +164,7 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
                     #[cfg(not(feature = "stream"))]
                     let _ = captured;
                 }
-                SessionEvent::LoginFinished if !streaming => {
+                SessionEvent::LoginFinished if !streaming && !args.keep_reading => {
                     info!("detected login end, assume initialization is finished");
                     break 'recv;
                 }
@@ -177,7 +179,7 @@ async fn capture(args: &Args, source: &SourceSpec) -> Option<Export> {
         }
 
         // Check if initialized for early exit in non-streaming mode
-        if !streaming && session.is_initialized().await {
+        if !streaming && session.is_initialized().await && !args.keep_reading {
             info!("retrieved all relevant packets, stop listening");
             break 'recv;
         }

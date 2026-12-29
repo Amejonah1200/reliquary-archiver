@@ -40,6 +40,10 @@ struct Args {
     /// Path to output .json file to, per default: archive_output-%Y-%m-%dT%H-%M-%S.json
     output: Option<PathBuf>,
 
+    /// Don't write the export once the capture ends, only collect what the packets contain
+    #[arg(long)]
+    no_export: bool,
+
     /// Read packets from .pcap file instead of capturing live packets. A pipe, or - for stdin,
     /// is read as packets are written to it
     #[cfg(feature = "pcap")]
@@ -54,6 +58,10 @@ struct Args {
     /// How long to wait in seconds until timeout is triggered for live captures
     #[arg(long, default_value_t = 120)]
     timeout: u64,
+
+    /// Continues reading from replay even if all of the export is ready (mainly used for debugging)
+    #[arg(short, long)]
+    keep_reading: bool,
 
     /// Host a websocket server to stream relic/lc updates in real-time.
     /// This also disables the timeout
