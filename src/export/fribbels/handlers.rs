@@ -23,6 +23,7 @@ use crate::export::fribbels::converters::*;
 use crate::export::fribbels::events::{CaptureEvent, Pull, PulledItem};
 use crate::export::fribbels::models::*;
 use crate::export::gacha::{Authkey, Banner, WARP_HISTORY_APP};
+use crate::export::tracking;
 
 /// The standard banner, which every account has and which features its whole pool
 const STANDARD_BANNER: u32 = 1001;
@@ -36,6 +37,9 @@ impl OptimizerExporter {
     pub(super) fn handle_login(&mut self, login: PlayerLoginScRsp) -> CaptureEvent {
         self.gacha.oneric_shards = login.basic_info.oneric_shard_count;
         self.gacha.stellar_jade = login.basic_info.stellar_jade_count;
+        // Nothing was known of the account's balances before its login, so there is no change to name
+        tracking::currency(self.uid, "stellar jade", self.gacha.stellar_jade, None);
+        tracking::currency(self.uid, "oneeric shard", self.gacha.oneric_shards, None);
 
         CaptureEvent::AccountInfo(AccountInfo {
             nickname: login.basic_info.nickname.clone(),
@@ -44,15 +48,27 @@ impl OptimizerExporter {
         })
     }
 
-    /// Converts the items and stores them, returning what was stored
+    /// Converts the items and stores them, returning what was stored. `baseline` marks the packet
+    /// that first shows the account's holdings, whose items are accounted for by kind rather than one
+    /// by one; in any other packet every item that moved gets a line naming it. Material stacks are
+    /// counted for `/metrics` in either packet, so the whole bag is there from the first inventory
     fn ingest_items(
         &mut self,
         relics: &[ProtoRelic],
         light_cones: &[ProtoLightCone],
         materials: &[ProtoMaterial],
+        baseline: bool,
     ) -> (Vec<Relic>, Vec<LightCone>, Vec<Material>) {
         let relics: Vec<Relic> = relics.iter().filter_map(|r| export_proto_relic(self.database, r)).collect();
         for relic in &relics {
+            if !baseline {
+                let action = if self.relics.contains_key(&relic._uid) {
+                    "updated"
+                } else {
+                    "added"
+                };
+                tracking::relic(self.uid, action, relic);
+            }
             self.relics.insert(relic._uid, relic.clone());
         }
 
@@ -61,11 +77,34 @@ impl OptimizerExporter {
             .filter_map(|equip| export_proto_light_cone(self.database, equip))
             .collect();
         for light_cone in &light_cones {
+            if !baseline {
+                let action = if self.light_cones.contains_key(&light_cone._uid) {
+                    "updated"
+                } else {
+                    "added"
+                };
+                tracking::light_cone(self.uid, action, light_cone);
+            }
             self.light_cones.insert(light_cone._uid, light_cone.clone());
         }
 
         let materials: Vec<Material> = materials.iter().filter_map(|m| export_proto_material(self.database, m)).collect();
+        // Every stack in the packet is counted at the number the account holds of it, baseline packet
+        // included: `/metrics` gives the whole inventory, relic remains and all
+        tracking::material_inventory(self.uid, &materials);
+        debug!(
+            uid = self.uid,
+            baseline,
+            relics = relics.len(),
+            light_cones = light_cones.len(),
+            materials = materials.len(),
+            "ingest_items converted the packet into exporter state"
+        );
         for material in &materials {
+            let previous = self.materials.get(&material.id).map(|previous| previous.count);
+            if !baseline {
+                tracking::material(self.uid, material, previous.map(|before| material.count as i64 - before as i64));
+            }
             self.materials.insert(material.id, material.clone());
         }
         if !materials.is_empty() {
@@ -73,23 +112,18 @@ impl OptimizerExporter {
             self.materials_updated = Some(jiff::Timestamp::now());
         }
 
-        debug!(
-            uid = self.uid,
-            relics = relics.len(),
-            light_cones = light_cones.len(),
-            materials = materials.len(),
-            "ingest_items converted the packet into exporter state"
-        );
-
         (relics, light_cones, materials)
     }
 
     pub(super) fn handle_inventory(&mut self, bag: GetBagScRsp) {
-        let (relics, light_cones, materials) = self.ingest_items(&bag.relic_list, &bag.equipment_list, &bag.material_list);
+        let (relics, light_cones, materials) = self.ingest_items(&bag.relic_list, &bag.equipment_list, &bag.material_list, true);
 
         info!(num = relics.len(), "found relics");
         info!(num = light_cones.len(), "found light cones");
         info!(num = materials.len(), "found materials");
+        tracking::holdings(self.uid, "relics", self.relics.len());
+        tracking::holdings(self.uid, "light cones", self.light_cones.len());
+        tracking::holdings(self.uid, "materials", self.materials.len());
     }
 
     pub(super) fn ingest_character(&mut self, proto_character: &ProtoCharacter) {
@@ -141,6 +175,8 @@ impl OptimizerExporter {
         for multipath_avatar_info in characters.avatar_path_data_info_list {
             self.ingest_multipath_character(&multipath_avatar_info);
         }
+
+        tracking::holdings(self.uid, "characters", self.characters.len());
     }
 
     fn get_multipath_base_id(&self, avatar_id: u32) -> u32 {
@@ -171,7 +207,7 @@ impl OptimizerExporter {
     pub(super) fn handle_player_sync(&mut self, sync: PlayerSyncScNotify) -> Vec<CaptureEvent> {
         let mut events = Vec::new();
 
-        let (relics, light_cones, materials) = self.ingest_items(&sync.relic_list, &sync.equipment_list, &sync.material_list);
+        let (relics, light_cones, materials) = self.ingest_items(&sync.relic_list, &sync.equipment_list, &sync.material_list, false);
 
         debug!(
             uid = self.uid,
@@ -211,6 +247,18 @@ impl OptimizerExporter {
                 oneric_shards_delta = self.gacha.oneric_shards as i64 - before.oneric_shards as i64,
                 "PlayerSyncScNotify carried the account's gacha currency"
             );
+            tracking::currency(
+                self.uid,
+                "stellar jade",
+                self.gacha.stellar_jade,
+                Some(self.gacha.stellar_jade as i64 - before.stellar_jade as i64),
+            );
+            tracking::currency(
+                self.uid,
+                "oneeric shard",
+                self.gacha.oneric_shards,
+                Some(self.gacha.oneric_shards as i64 - before.oneric_shards as i64),
+            );
 
             events.push(CaptureEvent::FundsChanged(self.gacha));
         }
@@ -218,9 +266,12 @@ impl OptimizerExporter {
         if !sync.del_relic_list.is_empty() {
             info!(num = sync.del_relic_list.len(), "found deleted relics");
             for del_relic in sync.del_relic_list.iter() {
-                if self.relics.remove(del_relic).is_none() {
-                    warn!(uid = &del_relic, "del_relic not found");
+                // Named before it is gone, so the log says which relic the account lost
+                match self.relics.get(del_relic) {
+                    Some(relic) => tracking::relic(self.uid, "deleted", relic),
+                    None => warn!(item_uid = *del_relic, "del_relic not found"),
                 }
+                self.relics.remove(del_relic);
             }
 
             events.push(CaptureEvent::RelicsDeleted(sync.del_relic_list));
@@ -229,9 +280,11 @@ impl OptimizerExporter {
         if !sync.del_equipment_list.is_empty() {
             info!(num = sync.del_equipment_list.len(), "found deleted light cones");
             for del_light_cone in sync.del_equipment_list.iter() {
-                if self.light_cones.remove(del_light_cone).is_none() {
-                    warn!(uid = &del_light_cone, "del_light_cone not found");
+                match self.light_cones.get(del_light_cone) {
+                    Some(light_cone) => tracking::light_cone(self.uid, "deleted", light_cone),
+                    None => warn!(item_uid = *del_light_cone, "del_light_cone not found"),
                 }
+                self.light_cones.remove(del_light_cone);
             }
 
             events.push(CaptureEvent::LightConesDeleted(sync.del_equipment_list));
@@ -255,6 +308,9 @@ impl OptimizerExporter {
 
         if !updated_characters.is_empty() {
             info!(num = updated_characters.len(), "found updated characters");
+            for character in &updated_characters {
+                tracking::character(self.uid, "updated", character);
+            }
             events.push(CaptureEvent::CharactersChanged(updated_characters));
         }
 
@@ -271,6 +327,7 @@ impl OptimizerExporter {
         };
 
         character.ability_version = set_avatar_enhanced.skilltree_version;
+        tracking::character(self.uid, "enhanced", character);
 
         Some(CaptureEvent::CharactersChanged(vec![character.clone()]))
     }
@@ -316,7 +373,7 @@ impl OptimizerExporter {
                 "gacha info not found, the optimizer won't get this pull's pity"
             );
         }
-        let items = gacha
+        let items: Vec<PulledItem> = gacha
             .gacha_item_list
             .iter()
             .map(|item| {
@@ -328,9 +385,18 @@ impl OptimizerExporter {
                         "pulled an item of unknown rarity, the optimizer won't get this pull's pity"
                     );
                 }
+                let name = self.database.warp_item_name(item_id);
+                tracking::pulled_item(
+                    self.uid,
+                    gacha.gacha_id,
+                    item_id,
+                    name.as_deref().unwrap_or("unknown to this version"),
+                    rarity,
+                );
                 PulledItem { item_id, rarity }
             })
             .collect();
+        tracking::pulls(self.uid, gacha.gacha_id, items.len(), gacha.next_gacha_random.checked_sub(1));
         Some(CaptureEvent::Pulled(Pull {
             gacha_id: gacha.gacha_id,
             // The response carries the counter the account's next warp request will send, one more

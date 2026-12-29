@@ -1,5 +1,17 @@
 #![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
 
+/// Adds whatever `/metrics` is told to count, or nothing at all when the `metrics` feature isn't
+/// built in. The gate lives here, so the modules reporting something never carry a `cfg` of their own.
+#[cfg(feature = "metrics")]
+macro_rules! counted {
+    ($($count:tt)*) => { $($count)* };
+}
+
+#[cfg(not(feature = "metrics"))]
+macro_rules! counted {
+    ($($count:tt)*) => {};
+}
+
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 
@@ -183,6 +195,9 @@ async fn main() {
     }
 
     debug!(?args, "the arguments this run was given");
+
+    // Where the `/metrics` counts go, before anything gets counted
+    counted!(reliquary_archiver::metrics::install());
 
     #[cfg(feature = "warps")]
     if let Some(dir) = &args.data_dir

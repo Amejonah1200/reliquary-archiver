@@ -1786,7 +1786,7 @@ mod tests {
             (Some(1), Some(2), Some(1), Some(1))
         );
         assert_eq!(saved.last_export, Some(from_second(100)));
-        // Credits are kept as currency even though the export puts them among its materials
+        // Credits ride among the export's materials, but the state keeps their count apart, as the credit column
         assert_eq!(saved.credit, Some(50));
         assert_eq!(store.export_json(UID).unwrap(), Some(serde_json::to_string(&export).unwrap()));
 
