@@ -19,12 +19,12 @@ use super::labels;
 use super::services::{self, Services};
 use super::settings::{BackgroundFill, ImageFit, Settings};
 use crate::i18n::{self, Intl, format_message};
+use crate::serve::ServerError;
 use crate::session::SessionEvent;
 use crate::warps::notice::{Progress, Unavailable};
 use crate::warps::service::{Command as WarpCommand, NO_ACCOUNT, ProfileChoice, Summary, Update as WarpUpdate};
 use crate::warps::stats::{Correction, Outcome, POOL_START, Place};
 use crate::warps::{Pool, item};
-use crate::websocket::ServerError;
 
 /// A capture error that isn't repeated for this long has resolved itself
 pub const CAPTURE_ERROR_TTL: Duration = Duration::from_secs(15);

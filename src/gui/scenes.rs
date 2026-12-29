@@ -12,11 +12,11 @@ use super::settings::{Accent, Anchor, BackgroundFill, ImageFit};
 use super::state::{
     Account, CaptureError, Funds, Inventory, LiveSync, Notice, Panel, PortError, ProfilePick, Roster, Screen, Ui, Update, WarpPage,
 };
+use crate::serve::ServerError;
 use crate::warps::Pool;
 use crate::warps::notice::Progress;
 use crate::warps::service::{KeyState, PoolBanner, ProfileChoice, Summary};
 use crate::warps::stats::{Featured, RateUps, pool_stats};
-use crate::websocket::ServerError;
 
 /// A name and what it changes in a fresh window
 pub type Scene = (&'static str, fn(&mut Ui));
@@ -363,7 +363,7 @@ pub(super) fn capture_error(at: Instant) -> CaptureError {
 
 const LOG: &str = "\
 2026-11-07T21:12:40.120Z  INFO reliquary_archiver::gui::settings: Loaded settings from C:\\Users\\Player\\AppData\\Local\\reliquary-archiver\\settings.json
-2026-11-07T21:12:40.311Z  INFO reliquary_archiver::websocket: Starting WebSocket server on 0.0.0.0:23313
+2026-11-07T21:12:40.311Z  INFO reliquary_archiver::serve: Starting server on 0.0.0.0:23313
 2026-11-07T21:12:40.402Z  INFO reliquary_archiver::capture: Discovered new device: pktmon
 2026-11-07T21:12:40.402Z  INFO reliquary_archiver::gui::worker: instructions: go to main menu screen and go to the \"Click to Start\" screen
 2026-11-07T21:13:02.877Z  INFO reliquary_archiver::accounts: discovered account uid=801234567

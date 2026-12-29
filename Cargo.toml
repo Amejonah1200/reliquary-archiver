@@ -331,13 +331,14 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = "2"
 
 [features]
-default = ["pcap", "stream", "warps"]
+default = ["pcap", "stream", "warps", "server"]
 # Counts what the capture and the warp database learn, and serves it as Prometheus text. Opt-in:
 # not in default, so a build without it has no counting and no `/metrics` route
 metrics = ["dep:metrics", "dep:metrics-prometheus", "dep:prometheus"]
 gui = [
     "stream",
     "warps",
+    "server",
     "dep:formatjs_intl",
     "dep:icu",
     "dep:formatjs_icu_messageformat_parser",
@@ -360,6 +361,10 @@ gui = [
     "windows-registry"
 ]
 stream = ["dep:axum", "dep:tower-http"]
+# Serves the HTTP API: every route but the liveness `/` and the websocket `/ws`, which `stream`
+# carries on its own. Implies `stream` — the API rides on the streaming server, and a build that
+# only relays the capture needs nothing more than `stream`
+server = ["stream"]
 # Keeps every warp in a database, synced with the game's history
 warps = ["dep:rusqlite", "dep:lz-str", "dep:reqwest", "dep:url", "dep:regex", "dep:tokio-util"]
 # Serves the banner art and the items' icons, passed through unchanged from hsr-warp-art
