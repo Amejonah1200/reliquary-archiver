@@ -13,6 +13,7 @@
 //! now holds, from the packet that first shows it, since `/metrics` reports the inventory rather than
 //! only what moved.
 
+use std::num::NonZeroI64;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -111,7 +112,7 @@ pub fn pulled_item(uid: Option<u32>, gacha_id: u32, item_id: u32, name: &str, ra
 
 /// The account's balance of `currency` is now `num`, moved by `delta`. Without a balance known
 /// before there is nothing to move from, so the line says it is the first one seen
-pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Option<i64>) {
+pub fn currency(uid: Option<u32>, currency: &'static str, num: u32, delta: Option<NonZeroI64>) {
     debug!(
         uid = uid,
         currency,
@@ -318,7 +319,7 @@ mod tests {
         Tracking::set(mode);
         tracing::subscriber::with_default(tracing_subscriber::Registry::default().with(subscriber), || {
             pulls(Some(602857786), 2142, 10, Some(1280));
-            currency(Some(602857786), "oneiric shard", 30_000, Some(-2_000));
+            currency(Some(602857786), "oneiric shard", 30_000, Some(NonZeroI64::new(-2_000).unwrap()));
             currency(Some(602857786), "stellar jade", 1_200, None);
             pull_recorded(602857786, 2142, 10, 1280);
             pulls_merged(602857786, "history", 3, 10, 1283);

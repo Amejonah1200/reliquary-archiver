@@ -1,3 +1,5 @@
+use std::num::NonZeroI64;
+
 use reliquary::network::command::proto::Avatar::Avatar as ProtoCharacter;
 use reliquary::network::command::proto::AvatarPathData::AvatarPathData;
 use reliquary::network::command::proto::ConfirmRelicBoxScRsp::ConfirmRelicBoxScRsp;
@@ -247,18 +249,12 @@ impl OptimizerExporter {
                 oneric_shards_delta = self.gacha.oneric_shards as i64 - before.oneric_shards as i64,
                 "PlayerSyncScNotify carried the account's gacha currency"
             );
-            tracking::currency(
-                self.uid,
-                "stellar jade",
-                self.gacha.stellar_jade,
-                Some(self.gacha.stellar_jade as i64 - before.stellar_jade as i64),
-            );
-            tracking::currency(
-                self.uid,
-                "oneiric shard",
-                self.gacha.oneric_shards,
-                Some(self.gacha.oneric_shards as i64 - before.oneric_shards as i64),
-            );
+            if let Some(delta) = NonZeroI64::new(self.gacha.stellar_jade as i64 - before.stellar_jade as i64) {
+                tracking::currency(self.uid, "stellar jade", self.gacha.stellar_jade, Some(delta));
+            }
+            if let Some(delta) = NonZeroI64::new(self.gacha.oneric_shards as i64 - before.oneric_shards as i64) {
+                tracking::currency(self.uid, "oneiric shard", self.gacha.oneric_shards, Some(delta));
+            }
 
             events.push(CaptureEvent::FundsChanged(self.gacha));
         }
