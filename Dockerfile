@@ -14,9 +14,9 @@ ARG RUST_VERSION=1.100.1
 # Name of the compiled binary produced by Cargo (must match Cargo.toml package name).
 ARG APP_NAME=reliquary-archiver
 # The features the image's binary is built with: reading .pcap files, the
-# websocket server, TZSP capture, the warp database, the metrics endpoint and
-# the banner art.
-ARG FEATURES=pcap-parser,stream,tzsp,warps,metrics,art
+# websocket server, the HTTP API, TZSP capture, the warp database, the
+# metrics endpoint and the banner art.
+ARG FEATURES=pcap-parser,stream,server,tzsp,warps,metrics,art
 
 ################################################################################
 # Build stage (DOI Rust image)
