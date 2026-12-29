@@ -5,10 +5,10 @@ it knows of each — who plays it, what its bag holds, how its warps stand, what
 and the banner catalog.
 
 The server itself needs the `stream` feature (`--stream`, port `--websocket-port`, default
-`23313`). The account and warp routes need `warps`. Browser pages may fetch from the origins
-`--cors-origin` lists (repeatable or comma separated, or `RELIQUARY_ARCHIVER_CORS_ORIGINS`); with
-none given, any origin is allowed. Answers are compressed for clients whose `accept-encoding`
-accepts gzip or deflate.
+`23313`). The account and warp routes need `warps`, the art routes need `art`. Browser pages may
+fetch from the origins `--cors-origin` lists (repeatable or comma separated, or
+`RELIQUARY_ARCHIVER_CORS_ORIGINS`); with none given, any origin is allowed. Answers are compressed
+for clients whose `accept-encoding` accepts gzip or deflate.
 
 ## Conventions
 
@@ -55,6 +55,9 @@ accepts gzip or deflate.
 | `POST /accounts/{uid}/status/sync` | `warps` | fetch the history now |
 | `GET /info/banners` | `warps` | every banner the database knows |
 | `GET /info/banners/{id}` | `warps` | one banner |
+| `GET /info/banners/{id}/art` | `art` | a banner's art layout, linked at its source |
+| `GET /info/art/{*file}` | `art` | an art file, as a redirect to its source — or, asked, cached and served |
+| `GET /info/art/items/{item}` | `art` | an item's icon, as a redirect to its source |
 | `GET /ws` | | the live capture's events, and the history's |
 
 ## Liveness
@@ -68,7 +71,7 @@ A liveness answer, as JSON:
   "status": "ok",
   "version": "0.21.0",
   "uptime_seconds": 3600,
-  "features": { "warps": true, "stream": true }
+  "features": { "warps": true, "art": true, "stream": true }
 }
 ```
 
@@ -76,8 +79,9 @@ A liveness answer, as JSON:
 - `version` is the archiver's own version.
 - `uptime_seconds` is how long the server has been up.
 - `features` says which halves this build compiled in, so a client knows which routes can answer:
-  `warps` (the account and warp routes) and `stream` (the capture the server rides on — always
-  true here, since the server module itself is behind `stream`).
+  `warps` (the account and warp routes), `art` (the banner art and the items' icons), and `stream`
+  (the capture the server rides on — always true here, since the server module itself is behind
+  `stream`).
 
 ## Accounts
 
@@ -508,6 +512,108 @@ ends, and ended after it begins, or with no end at all.
 
 The banner `id`, as the same object `/info/banners` lists for it, or `404` when the database
 doesn't know it.
+
+## Art
+
+The art routes hand out hsr-warp-art's files at their source by default: its files are
+content-addressed and immutable, and they sit in an R2 bucket behind Cloudflare's cache, so the
+archiver redirects to them and lets the browser and the CDN cache from there. A request carrying
+`?cache=true` gets the bytes from the archiver instead — it fetches the file once, keeps it under
+the cache folder, and serves it from there — for clients that would rather get everything from one
+place. What the archiver fetches on its own, beyond asked files, is the manifest (`index.json`),
+never edge-cached — it's how a new version is found out — with a kept copy standing in for a day,
+and for a source that can't be reached at all.
+
+The source is hsr-warp-art's bucket (`https://sparxie.anemew.me`) unless
+`RELIQUARY_ARCHIVER_WARP_ART` says otherwise: an http(s) address is a URL to ask, anything else a
+folder to read — for trying a new extraction without touching the bucket.
+
+### `GET /info/banners/{id}/art`
+
+A banner's art, as the manifest lays it out: every layer with its file's address at the art's
+source, and the panel behind them.
+
+```json
+{
+  "build": "20261029-0524",
+  "layers": [
+    {
+      "url": "https://sparxie.anemew.me/characters/1306/avatar.jxl?v=9f27bc41d0e8a613",
+      "layer": "avatar",
+      "canvas": [1920, 1080],
+      "rect": [0, 0, 1920, 1080],
+      "on_screen": [0, 0, 1920, 1080],
+      "weight": {
+        "centre": [960.5, 540],
+        "core": [700, 100, 520, 900],
+        "person": [720, 120, 480, 860],
+        "head": [880, 160, 160, 160]
+      }
+    }
+  ],
+  "surface": {
+    "fill": { "start": [0.1, 0.1, 0.2, 1], "end": [0.05, 0.05, 0.1, 1] },
+    "fade": null,
+    "pattern": null
+  }
+}
+```
+
+- Each layer's `url` is `{source}/{file}?v={version}`, where `version` is the file's sha256's
+  first 16 hex digits, or the game build when the manifest has no hash for it. The bucket's edge
+  cache keeps files a year, and a new version is then a new address rather than a stale copy.
+- `layer` is `"backdrop"`, `"bg"`, `"avatar"` (the character or light cone), `"front"`,
+  `"front2"` (a second front, over the first: some collab banners have two), `"tab"` and
+  `"tab_selected"` (the banner's ticket on the warp screen's tabs — whole pictures, not pieces of
+  the canvas).
+- `canvas` is the canvas the banner's layers are cut from; `rect` is this layer's piece of it —
+  x, y, width, height from the top left; `on_screen` is where the game draws the canvas on its
+  1920x1080 reference screen.
+- `weight` is where the layer's visual weight sits, measured from its opacity: `centre`, `core`
+  (the box holding most of it, without the props and effects), and `person`/`head` when an anime
+  person detector found them. `null` when the manifest has none.
+- `surface` is the panel behind the art in the game: `fill` and `fade` as sRGB+alpha colors in
+  0..1 (a gradient's two ends, the game's runs between them at an angle), and `pattern` — a motif
+  tiled over both, with its `file` a path under the art's source (join it to the source base any
+  layer `url` carries), its `color` what the game draws it in, and its `tile` one copy's size on
+  the 1920x1080 reference screen. `null` when the art has no panel behind it.
+
+Statuses: `503` while the archiver isn't keeping a warp history — the item the banner's art is
+filed under is looked up in the database — or when there's no cache folder to keep the art in;
+`404` when the database doesn't know the banner, when it features no 5 star the game's data rates
+(so its art is filed under none), or when the manifest has none of that banner; `502` when the
+manifest can't be had.
+
+A client that would rather have the archiver serve a layer's bytes, or serve them from its cache,
+can ask for the same path at `GET /info/art/{*file}` below.
+
+### `GET /info/art/{*file}`
+
+An art file, by the path the manifest files it under — `characters/1306/avatar.jxl`, say, the path
+a layer `url` carries after the source's base — and versioned the same way, `?v=`.
+
+By default — `cache` left out, or `?cache=false` — this is a `302` redirect to the file's address
+at the art's source, `{source}/{file}?v={version}`, transparent to the `<img>` and the CDN that
+consume it. A request carrying `?cache=true` gets the bytes from the archiver instead: the file is
+fetched from the source once, kept under the cache folder, and served from there — for clients that
+would rather get everything from one place, or that can't reach the source's CDN. The cache is keyed
+by the version, so a new version is a new address and an old one is never stale.
+
+Statuses: `400` for a `cache` that isn't `true` or `false`, or a path that would reach outside the
+art; `502` when the file can't be had from the source in cache mode; `503` when there's no cache
+folder to keep it in. A plain redirect only points — whether the file is there is the source's
+answer.
+
+### `GET /info/art/items/{item}`
+
+An item's icon, as a `302` redirect to the icon's address at the art's source, versioned the same
+way — or, with `?cache=true`, fetched once, cached and served the way `GET /info/art/{*file}` does.
+An item's icon isn't enumerated in any manifest, so this route is the directory that maps an id to
+a link — and a redirect is transparent to the `<img>` that consumes it. This is what pairs with
+the `item_id` the JSON history gives each pull.
+
+Statuses: `400` for a `cache` that isn't `true` or `false`; `404` when the art has no icon for that
+item; `502`/`503` as above.
 
 ## WebSocket
 
