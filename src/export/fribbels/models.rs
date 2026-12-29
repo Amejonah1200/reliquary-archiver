@@ -1,5 +1,6 @@
 use std::ops::Not;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 
@@ -15,6 +16,12 @@ pub struct Export {
     pub relics: Vec<Relic>,
     pub characters: Vec<Character>,
     pub recon_relics: Vec<u32>,
+    /// The Trailblazer's character id — 8000 and up, one per path and gender — which clients
+    /// resolve from their game data, as they do every other id. Kept out of the export's JSON:
+    /// it's the warp database's, not the optimizer's, so it rides the capture's `Initialized`
+    /// event and lands in the accounts' own column
+    #[serde(skip)]
+    pub trailblazer_id: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -23,7 +30,36 @@ pub struct Metadata {
     pub trailblazer: Option<&'static str>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
+/// Who plays an account and how far they've reached, as its login packet says. Kept off the wire,
+/// it goes to the database so an account is known even after a restart
+#[derive(Debug, Clone)]
+pub struct AccountInfo {
+    pub nickname: String,
+    pub level: u32,
+    pub world_level: u32,
+}
+
+/// What an account's login and its saved export say about it: who plays it, what it holds, and when
+/// its export was last saved. Kept off the wire. The warp database stores it, and a run's start
+/// counts it, so an account stands where it last stood rather than at nothing. A field is `None`
+/// until something has said it
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExportState {
+    pub nickname: Option<String>,
+    pub level: Option<u32>,
+    pub world_level: Option<u32>,
+    pub trailblazer: Option<String>,
+    pub funds: Option<GachaFunds>,
+    /// Credits, which ride in the bag of materials but are the account's money
+    pub credit: Option<u32>,
+    pub relics: Option<usize>,
+    pub light_cones: Option<usize>,
+    pub characters: Option<usize>,
+    pub materials: Option<usize>,
+    pub last_export: Option<Timestamp>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GachaFunds {
     pub stellar_jade: u32,
     pub oneric_shards: u32,
@@ -112,6 +148,14 @@ pub struct Material {
     pub count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expire_time: Option<u64>,
+}
+
+impl Material {
+    /// Whether the stack is the account's money. It rides in the bag of materials but is accounted
+    /// for as currency, as `Credit`
+    pub fn is_credit(&self) -> bool {
+        self.name == "Credit"
+    }
 }
 
 #[serde_as]

@@ -11,6 +11,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::Serialize;
+
 use super::{Pool, Pull};
 
 /// The 5 stars the standard warp gives. A lost 50/50 gives one of them, but can give others too, so
@@ -22,7 +24,7 @@ pub const STANDARD_FIVE_STARS: [u32; 14] = [
 ];
 
 /// How a 4 or 5 star turned out on a banner with a raised rate
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Outcome {
     /// The featured item, on a 50/50
     Won,
@@ -37,7 +39,7 @@ pub enum Outcome {
 }
 
 /// A 4 or 5 star and the pity it came at
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Highlight {
     pub item_id: u32,
     pub pity: u32,
@@ -63,7 +65,7 @@ pub enum Place {
 /// A change the user made to what the pulls work out to: for when the history is missing pulls
 /// (older than the game keeps, or typed into Star Rail Station by hand), or a 50/50 is known better
 /// than the pulls tell. It's pinned to a pull, so pulls kept later still count around it
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Correction {
     /// The 5 and 4 star counters: at the pull, the pity it came at; after it, the pity so far
     pub pity5: Option<u32>,
@@ -88,7 +90,7 @@ pub const POOL_START: i64 = 0;
 /// [`POOL_START`] with [`Place::After`]) and where
 pub type Corrections = HashMap<(i64, Place), Correction>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PoolStats {
     pub pool: Pool,
     pub total: usize,
@@ -100,10 +102,16 @@ pub struct PoolStats {
     pub guarantee4: Option<bool>,
     pub count5: usize,
     pub count4: usize,
+    /// The average pity the pool's 5 stars came at
     pub avg_pity5: Option<f32>,
+    /// The average pity the pool's 4 stars came at
+    pub avg_pity4: Option<f32>,
     /// 50/50s won and played, over the 5 stars where it's known
     pub won5: usize,
     pub played5: usize,
+    /// The banner's rate-up 4 stars won and played, over the 4 stars where it's known
+    pub won4: usize,
+    pub played4: usize,
     /// The 5 stars, newest first
     pub fives: Vec<Highlight>,
     /// The latest pulls, newest first
@@ -123,7 +131,7 @@ impl PoolStats {
 }
 
 /// One of a pool's latest pulls
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecentPull {
     pub pull: Pull,
     /// The count it was made at: the 4 star counter's for a 4 star, the 5 star counter's otherwise
@@ -177,8 +185,11 @@ pub fn pool_stats(
         count5: 0,
         count4: 0,
         avg_pity5: None,
+        avg_pity4: None,
         won5: 0,
         played5: 0,
+        won4: 0,
+        played4: 0,
         fives: Vec::new(),
         recent: Vec::new(),
         starts_unknown: !complete && carried_in.is_none() && !ordered.is_empty(),
@@ -188,6 +199,7 @@ pub fn pool_stats(
         set_after(&mut stats, &mut walk, &start);
     }
     let mut pity5_sum = 0u32;
+    let mut pity4_sum = 0u32;
     let recent_from = ordered.len().saturating_sub(RECENT);
 
     for (i, pull) in ordered.iter().enumerate() {
@@ -221,6 +233,14 @@ pub fn pool_stats(
             }
             4 => {
                 stats.count4 += 1;
+                pity4_sum += pity4;
+                // The same record the 5 stars keep: the ones whose rate-up the pulls tell went one
+                // way or the other, the user's corrections among them, the guaranteed and the
+                // unknown out
+                if matches!(outcome, Outcome::Won | Outcome::Lost) {
+                    stats.played4 += 1;
+                    stats.won4 += usize::from(outcome == Outcome::Won);
+                }
                 stats.pity4 = 0;
             }
             _ => {}
@@ -246,15 +266,93 @@ pub fn pool_stats(
     if stats.count5 > 0 {
         stats.avg_pity5 = Some(pity5_sum as f32 / stats.count5 as f32);
     }
+    if stats.count4 > 0 {
+        stats.avg_pity4 = Some(pity4_sum as f32 / stats.count4 as f32);
+    }
     stats.fives.reverse();
     stats.recent.reverse();
     stats
 }
 
-/// Each pull's outcome, in the order of `pulls`, which can hold any pools in any order. An outcome
+/// What each pull's record says: its outcome, the pity counter it was made at, and whether a
+/// correction is pinned to it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordedPull {
+    pub outcome: Outcome,
+    /// The counter the pull was made at: the 4 star counter for a 4 star, the 5 star counter
+    /// otherwise
+    pub pity: u32,
+    /// Whether a correction is pinned to the pull, at or after its row, so the outcome and pity
+    /// are the user's
+    pub corrected: bool,
+}
+
+/// Each pull's record, in the order of `pulls`, which can hold any pools in any order. An outcome
 /// that rests on the standard 5 stars rather than on what's known of the banner, or on the first
 /// 50/50 being played, is `Unknown`, for keeping outcomes somewhere they'd be taken as known. The
 /// user's corrections are. `complete` says the pulls reach back to the account's first warp
+pub fn recorded_pulls(
+    pulls: &[Pull],
+    rate_ups: &RateUps,
+    corrections: &HashMap<Pool, Corrections>,
+    complete: bool,
+    rarity: impl Fn(u32) -> Option<u8>,
+) -> Vec<RecordedPull> {
+    let none = Corrections::new();
+    let mut records = vec![
+        RecordedPull {
+            outcome: Outcome::None,
+            pity: 0,
+            corrected: false
+        };
+        pulls.len()
+    ];
+    for pool in Pool::ALL {
+        let corrections = corrections.get(&pool).unwrap_or(&none);
+        let mut ordered: Vec<usize> = (0..pulls.len()).filter(|&i| pulls[i].pool == pool).collect();
+        ordered.sort_by_key(|&i| pulls[i].sort_key());
+        let mut walk = Walk::new(pool, complete);
+        let mut pity4 = 0;
+        let mut pity5 = 0;
+        if let Some(start) = corrections.get(&(POOL_START, Place::After)) {
+            walk.set(start);
+            pity5 = start.pity5.unwrap_or(pity5);
+            pity4 = start.pity4.unwrap_or(pity4);
+        }
+        for i in ordered {
+            let pull = &pulls[i];
+            let at = pull.row.and_then(|row| corrections.get(&(row, Place::At)));
+            pity4 = at.and_then(|c| c.pity4).unwrap_or(pity4 + 1);
+            pity5 = at.and_then(|c| c.pity5).unwrap_or(pity5 + 1);
+            let outcome = match at.and_then(|c| c.outcome) {
+                Some(outcome) => walk.force(pull, outcome),
+                None => match walk.step(pull, rate_ups, &rarity) {
+                    (_, Some(Basis::Guess)) => Outcome::Unknown,
+                    (outcome, _) => outcome,
+                },
+            };
+            let after = pull.row.and_then(|row| corrections.get(&(row, Place::After)));
+            records[i] = RecordedPull {
+                outcome,
+                pity: if pull.rarity == 4 { pity4 } else { pity5 },
+                corrected: at.is_some() || after.is_some(),
+            };
+            match pull.rarity {
+                5 => pity5 = 0,
+                4 => pity4 = 0,
+                _ => {}
+            }
+            if let Some(after) = after {
+                walk.set(after);
+                pity5 = after.pity5.unwrap_or(pity5);
+                pity4 = after.pity4.unwrap_or(pity4);
+            }
+        }
+    }
+    records
+}
+
+/// Each pull's outcome, in the order of `pulls`, which can hold any pools in any order
 pub fn recorded_outcomes(
     pulls: &[Pull],
     rate_ups: &RateUps,
@@ -262,32 +360,10 @@ pub fn recorded_outcomes(
     complete: bool,
     rarity: impl Fn(u32) -> Option<u8>,
 ) -> Vec<Outcome> {
-    let none = Corrections::new();
-    let mut outcomes = vec![Outcome::None; pulls.len()];
-    for pool in Pool::ALL {
-        let corrections = corrections.get(&pool).unwrap_or(&none);
-        let mut ordered: Vec<usize> = (0..pulls.len()).filter(|&i| pulls[i].pool == pool).collect();
-        ordered.sort_by_key(|&i| pulls[i].sort_key());
-        let mut walk = Walk::new(pool, complete);
-        if let Some(start) = corrections.get(&(POOL_START, Place::After)) {
-            walk.set(start);
-        }
-        for i in ordered {
-            let pull = &pulls[i];
-            let at = pull.row.and_then(|row| corrections.get(&(row, Place::At)));
-            outcomes[i] = match at.and_then(|c| c.outcome) {
-                Some(outcome) => walk.force(pull, outcome),
-                None => match walk.step(pull, rate_ups, &rarity) {
-                    (_, Some(Basis::Guess)) => Outcome::Unknown,
-                    (outcome, _) => outcome,
-                },
-            };
-            if let Some(after) = pull.row.and_then(|row| corrections.get(&(row, Place::After))) {
-                walk.set(after);
-            }
-        }
-    }
-    outcomes
+    recorded_pulls(pulls, rate_ups, corrections, complete, rarity)
+        .into_iter()
+        .map(|record| record.outcome)
+        .collect()
 }
 
 /// Sets the counters and guarantees to what a [`Place::After`] correction says
@@ -479,6 +555,9 @@ mod tests {
         assert_eq!(outcomes, [Outcome::Lost, Outcome::Guaranteed, Outcome::Won]);
         assert_eq!(stats.guarantee5, Some(false));
         assert_eq!((stats.won5, stats.played5), (1, 2));
+        // The lost ones are what the played ones less the won ones: the star that arrived
+        // guaranteed — its 50/50 having been lost before it — is out of the record
+        assert_eq!(stats.played5 - stats.won5, 1);
     }
 
     #[test]
@@ -497,6 +576,52 @@ mod tests {
         let rarity = |item| Some(if item == 1506 { 5 } else { 4 });
         let known = pool_stats(Pool::Character, &refs, &rate_ups, &Default::default(), true, rarity);
         assert_eq!(known.guarantee4, Some(true));
+    }
+
+    #[test]
+    fn the_four_stars_carry_their_average_pity_and_their_record() {
+        // A banner whose record lists a 5 star and 4 stars among its rate-ups
+        let mut rate_ups = RateUps::new();
+        rate_ups.insert(2116, Featured {
+            items: [1506, 1214, 1109].into_iter().collect(),
+            not: HashSet::new(),
+        });
+        // 1506 is a 5 star, 1214 and 1109 are 4 stars
+        let rarity = |item| Some(if item == 1506 { 5 } else { 4 });
+        let pulls = [
+            pull(1, 2116, 1214, 4), // the featured 4 star: won, at pity 1
+            pull(2, 2116, 20000, 3),
+            pull(3, 2116, 21002, 4), // the list has 4 stars, so one off it lost, at pity 2
+            pull(4, 2116, 1109, 4),  // lost before it, so this one came guaranteed, at pity 1
+        ];
+        let refs: Vec<&Pull> = pulls.iter().collect();
+        let stats = pool_stats(Pool::Character, &refs, &rate_ups, &Default::default(), true, rarity);
+        // The 4 stars came at pity 1, 2 and 1
+        assert_eq!(stats.avg_pity4, Some(4.0 / 3.0));
+        // The won and the lost, the guaranteed one out of the record
+        assert_eq!((stats.won4, stats.played4), (1, 2));
+
+        // A 4 star on a banner the record doesn't know is out of the record too
+        let unknown = pool_stats(Pool::Character, &refs, &RateUps::new(), &Default::default(), true, rarity);
+        assert_eq!((unknown.won4, unknown.played4), (0, 0));
+
+        // So is one on a standard banner, which has no raised rate; its pity still averages
+        let standard = [pull(5, 1001, 1214, 4)];
+        let standard_refs: Vec<&Pull> = standard.iter().collect();
+        let stats = pool_stats(Pool::Standard, &standard_refs, &RateUps::new(), &Default::default(), true, rarity);
+        assert_eq!((stats.won4, stats.played4), (0, 0));
+        assert_eq!(stats.avg_pity4, Some(1.0));
+
+        // A correction that says how a 4 star's rate-up went counts in the record, as the pulls'
+        // own outcomes do — the record is worked out over the whole history, corrections included
+        let kept_pull = [kept(pull(6, 2116, 21002, 4))];
+        let kept_refs: Vec<&Pull> = kept_pull.iter().collect();
+        let corrections = Corrections::from([((6, Place::At), Correction {
+            outcome: Some(Outcome::Won),
+            ..Default::default()
+        })]);
+        let stats = pool_stats(Pool::Character, &kept_refs, &RateUps::new(), &corrections, true, rarity);
+        assert_eq!((stats.won4, stats.played4), (1, 1));
     }
 
     #[test]
@@ -591,6 +716,17 @@ mod tests {
         assert_eq!(stats.fives[0].pity, 62);
         assert_eq!(stats.fives[0].outcome, Outcome::Guaranteed);
         assert!(!stats.starts_unknown);
+        // What the user said the counters were set to, as they gave it
+        assert_eq!(
+            stats.carried_in,
+            Some(Correction {
+                pity5: Some(60),
+                pity4: None,
+                guarantee5: Some(true),
+                guarantee4: None,
+                outcome: None,
+            })
+        );
     }
 
     #[test]

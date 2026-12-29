@@ -5,17 +5,15 @@
 //! (when to stop, what to show the user) to whoever drives it: the CLI or the GUI worker.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::Instant;
 
-use futures::lock::Mutex;
 use reliquary::network::command::command_id::{PlayerLoginFinishScRsp, PlayerLoginScRsp};
 use reliquary::network::command::{GameCommand, GameCommandError};
 use reliquary::network::{ConnectionPacket, ConnectionPacketError, GamePacket, GameSniffer, NetworkError};
 use reliquary_archiver::export::fribbels::Export;
 use tracing::{debug, info, trace, warn};
 
-use crate::accounts::{Captured, MultiAccountManager};
+use crate::accounts::{Captured, MultiAccountManager, SharedManager};
 use crate::capture::Packet;
 use crate::merge::{MessageKey, SourceMerger};
 use crate::stall::{STALL_THRESHOLD, StallChange, StallDetector};
@@ -52,7 +50,7 @@ pub enum SessionEvent {
 pub struct CaptureSession {
     sniffers: HashMap<u64, GameSniffer>,
     merger: SourceMerger,
-    manager: Arc<Mutex<MultiAccountManager>>,
+    manager: SharedManager,
     /// Sources that sent something that isn't game traffic and are ignored from then on. Only set
     /// for captures with several sources, where dropping one leaves the others reading
     poisoned_sources: Option<HashSet<u64>>,
@@ -67,7 +65,7 @@ impl CaptureSession {
     /// that can't be parsed, which is what short-lived captures over all network interfaces want.
     /// A source that carries everything, like a TZSP listener, must not be poisoned: it would take
     /// the whole capture with it. See [`crate::capture::SourceSpec::poisons_sources`].
-    pub fn new(manager: Arc<Mutex<MultiAccountManager>>, poison_sources: bool) -> Self {
+    pub fn new(manager: SharedManager, poison_sources: bool) -> Self {
         Self {
             sniffers: HashMap::new(),
             merger: SourceMerger::new(),
@@ -235,7 +233,7 @@ impl CaptureSession {
         }
 
         // Route command to the correct exporter
-        let captured = self.manager.lock().await.read_command(conv_id, command);
+        let captured = read_command(self.manager.clone(), conv_id, command).await;
         debug!(
             conv_id,
             captured = captured.len(),
@@ -265,16 +263,47 @@ impl CaptureSession {
 
     /// Whether everything needed for an export of the latest account has been captured
     pub async fn is_initialized(&self) -> bool {
-        self.manager
-            .lock()
-            .await
-            .latest_exporter()
-            .is_some_and(|exporter| exporter.is_initialized())
+        with_exporters(self.manager.clone(), |manager| {
+            manager.latest_exporter().is_some_and(|exporter| exporter.is_initialized())
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Export whatever has been captured for the latest account
     pub async fn export(&self) -> Option<Export> {
-        self.manager.lock().await.latest_exporter()?.export()
+        with_exporters(self.manager.clone(), |manager| manager.latest_exporter()?.export()).await?
+    }
+}
+
+/// Reads a command on a blocking thread, where its protobuf and the account's holdings are turned
+/// into exporter state without holding up the runtime thread that reads packets. Commands still
+/// reach the exporters in the order the capture read them, because the session waits for each one.
+async fn read_command(manager: SharedManager, conv_id: u32, command: GameCommand) -> Vec<Captured> {
+    with_exporters(manager, move |manager| manager.read_command(conv_id, command))
+        .await
+        .unwrap_or_default()
+}
+
+/// Runs `what` against the account's exporters on a blocking thread, where the lock can be taken
+/// without an await: reading an account's holdings is heavy CPU work, and the runtime threads
+/// reading packets shouldn't wait for it.
+async fn with_exporters<T: Send + 'static>(
+    manager: SharedManager,
+    what: impl FnOnce(&mut MultiAccountManager) -> T + Send + 'static,
+) -> Option<T> {
+    match tokio::task::spawn_blocking(move || {
+        // A panic in an exporter poisons the lock but leaves what it knew, which is what an export needs
+        let mut manager = manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        what(&mut manager)
+    })
+    .await
+    {
+        Ok(learned) => Some(learned),
+        Err(e) => {
+            warn!(%e, "the thread that read the account's exporters stopped");
+            None
+        }
     }
 }
 
@@ -335,7 +364,7 @@ pub async fn export_from_file(replay: crate::capture::Replay) -> Option<Export> 
         }
     };
 
-    let mut session = CaptureSession::new(Arc::new(Mutex::new(MultiAccountManager::new())), false);
+    let mut session = CaptureSession::new(std::sync::Arc::new(std::sync::Mutex::new(MultiAccountManager::new())), false);
 
     while let Some(packet) = packets.next().await {
         match packet {
@@ -392,7 +421,7 @@ mod tests {
     }
 
     fn session() -> CaptureSession {
-        CaptureSession::new(Arc::new(Mutex::new(MultiAccountManager::new())), false)
+        CaptureSession::new(std::sync::Arc::new(std::sync::Mutex::new(MultiAccountManager::new())), false)
     }
 
     /// Feeds `data` to the session once per source and collects every event

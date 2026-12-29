@@ -563,6 +563,7 @@ fn warps(s: &mut Ui, synced: bool) {
         key: Some(KeyState {
             origin: crate::warps::store::KeyOrigin::Capture,
             obtained_at: crate::warps::from_second(if synced { now - 1800 } else { now - 3 * 86400 }),
+            refused_at: None,
         }),
         last_sync: Some(crate::warps::from_second(now - 240)),
         last_error: None,

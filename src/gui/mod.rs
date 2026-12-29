@@ -20,18 +20,17 @@
 
 use std::cell::RefCell;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use futures::lock::Mutex;
 use reliquary_archiver::export::fribbels::CaptureEvent;
 use rune::{App, AppHandle, AppSpec, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx};
 use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::WatchStream;
 use tracing::info;
 
-use crate::accounts::{Captured, MultiAccountManager};
+use crate::accounts::{Captured, MultiAccountManager, SharedManager};
 use crate::capture::Tap;
 use crate::i18n::{Intl, format_message};
 use crate::session::SessionEvent;
@@ -323,11 +322,19 @@ fn keep_on_screen(window: &rune::WindowHandle, handle: &AppHandle<Ui>) {
 /// service and to `captures`
 async fn forward_worker(
     app: AppHandle<Ui>,
-    manager: Arc<Mutex<MultiAccountManager>>,
+    manager: SharedManager,
     taps: Vec<Tap>,
     captures: broadcast::Sender<Captured>,
-    warps: WarpService,
+    mut warps: watch::Receiver<Option<Arc<WarpService>>>,
 ) {
+    // The warp database may still be opening: wait for it to be there, so no capture is sent into
+    // the void
+    let warps = loop {
+        let current = warps.borrow().clone();
+        if current.is_some() || warps.changed().await.is_err() {
+            break current;
+        }
+    };
     let mut events = pin!(worker::archiver_worker(manager.clone(), taps));
     // Every packet is reported, the window only needs to hear about the first one
     let mut traffic = false;
@@ -349,7 +356,9 @@ async fn forward_worker(
                 if matches!(captured.event, CaptureEvent::LoggedIn) {
                     app.update(move |s, _| s.account_logged_in(uid));
                 }
-                warps.send(WarpCommand::Capture(captured.clone()));
+                if let Some(warps) = &warps {
+                    warps.send(WarpCommand::Capture(captured.clone()));
+                }
                 captures.send(captured).ok();
                 refresh_inventory(&app, &manager, uid).await;
             }
@@ -360,7 +369,7 @@ async fn forward_worker(
 
 /// Counts what the account holds, once all of it arrived
 async fn refresh_inventory(app: &AppHandle<Ui>, manager: &Mutex<MultiAccountManager>, uid: u32) {
-    let manager = manager.lock().await;
+    let manager = manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(exporter) = manager.account_exporter(uid) else {
         return;
     };
@@ -395,12 +404,13 @@ async fn refresh_inventory(app: &AppHandle<Ui>, manager: &Mutex<MultiAccountMana
 /// Runs the WebSocket server and reports its port and clients to the window
 async fn forward_server(
     app: AppHandle<Ui>,
-    manager: Arc<Mutex<MultiAccountManager>>,
+    manager: SharedManager,
     captures: broadcast::Sender<Captured>,
     port_rx: watch::Receiver<PortCommand>,
     selected_rx: watch::Receiver<Option<u32>>,
+    warps: watch::Receiver<Option<Arc<WarpService>>>,
 ) {
-    let (ports, clients) = start_dynamic_websocket_server(WatchStream::new(port_rx), manager, captures, selected_rx);
+    let (ports, clients) = start_dynamic_websocket_server(WatchStream::new(port_rx), manager, captures, selected_rx, warps);
 
     let client_app = app.clone();
     tokio::spawn(async move {

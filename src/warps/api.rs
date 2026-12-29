@@ -47,7 +47,9 @@ impl HistoryKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The history API's answer when a request fails. The HTTP API sends it as this enum's JSON — the
+/// variant that happened, `"Expired"` or `{"Rejected": "…"}` — and the window puts it in words
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum ApiError {
     /// The authkey is too old, the game hands out a new one when the history page is opened
     Expired,

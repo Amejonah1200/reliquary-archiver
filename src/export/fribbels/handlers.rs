@@ -32,9 +32,16 @@ impl OptimizerExporter {
         self.uid = Some(token.uid);
     }
 
-    pub(super) fn handle_login(&mut self, login: PlayerLoginScRsp) {
+    /// What the login says the account is, and what it holds of gacha currency
+    pub(super) fn handle_login(&mut self, login: PlayerLoginScRsp) -> CaptureEvent {
         self.gacha.oneric_shards = login.basic_info.oneric_shard_count;
         self.gacha.stellar_jade = login.basic_info.stellar_jade_count;
+
+        CaptureEvent::AccountInfo(AccountInfo {
+            nickname: login.basic_info.nickname.clone(),
+            level: login.basic_info.level,
+            world_level: login.basic_info.world_level,
+        })
     }
 
     /// Converts the items and stores them, returning what was stored
@@ -60,6 +67,10 @@ impl OptimizerExporter {
         let materials: Vec<Material> = materials.iter().filter_map(|m| export_proto_material(self.database, m)).collect();
         for material in &materials {
             self.materials.insert(material.id, material.clone());
+        }
+        if !materials.is_empty() {
+            // The bag arrived with this packet, so this is when the account's holdings were last seen
+            self.materials_updated = Some(jiff::Timestamp::now());
         }
 
         debug!(
@@ -105,6 +116,8 @@ impl OptimizerExporter {
         if Database::is_trailblazer(character_id) {
             // Each path has a trailblazer of either gender: Stelle on even ids, Caelus on odd ones
             self.trailblazer = Some(if character_id % 2 == 0 { "Stelle" } else { "Caelus" });
+            // The warp database keeps the id itself, which clients resolve from their game data
+            self.trailblazer_id = Some(character_id);
         }
 
         self.characters.insert(character_id, character);
