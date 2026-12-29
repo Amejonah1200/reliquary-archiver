@@ -44,7 +44,8 @@ pub async fn wait_for_new_lines() {
 /// KCP errors) are often the only sign of why a capture got stuck, so they belong in screenshots.
 ///
 /// Targets match by prefix and the longest one wins, so `reliquary=warn` doesn't override
-/// `reliquary_archiver=info`.
+/// `reliquary_archiver=info`. That also lets accounting lines through when their target is
+/// `reliquary_archiver::gacha`.
 const DEFAULT_DIRECTIVES: &str = "reliquary_archiver=info,reliquary=warn,pktmon=warn";
 
 /// One step up from [`DEFAULT_DIRECTIVES`]. The libraries' info logs include every decoded
@@ -85,7 +86,7 @@ pub fn set_console_level(level: LevelFilter) {
     let filter = console_filter(directives_for_level(level));
     let result = handle.modify(|f| *f = filter);
     if let Err(e) = result {
-        tracing::error!("Failed to change log level: {}", e);
+        tracing::error!(%e, "could not change the log level");
     }
 }
 
@@ -152,8 +153,11 @@ impl<'a, A: io::Write, B: io::Write> MakeWriter<'a> for DualWriter<A, B> {
 
 /// Sets up logging to the console and the log buffer, and to `log_path` as JSON.
 ///
+/// `json` makes the console print every line as JSON instead of plain text, while `log_path`
+/// writes the JSON logs to a file.
+///
 /// The console log is set up even when the log file can't be created, so the error can be logged.
-pub fn tracing_init(verbose: u8, log_path: Option<&Path>) -> io::Result<()> {
+pub fn tracing_init(verbose: u8, log_path: Option<&Path>, json: bool) -> io::Result<()> {
     tracing_log::LogTracer::init().unwrap();
 
     // RUST_LOG replaces the defaults entirely when it's set
@@ -171,10 +175,12 @@ pub fn tracing_init(verbose: u8, log_path: Option<&Path>) -> io::Result<()> {
         });
 
     let (filter, handle) = reload::Layer::new(console_filter(&directives));
+    // `--json` prints the console log lines as JSON objects instead of plain text
     let console_log = tracing_subscriber::fmt::layer()
         .with_ansi(false)
-        .with_writer(DualWriter::new(VecWriter, io::stdout()))
-        .with_filter(filter);
+        .with_writer(DualWriter::new(VecWriter, io::stdout()));
+    let console_log = if json { console_log.json().boxed() } else { console_log.boxed() };
+    let console_log = console_log.with_filter(filter);
 
     CONSOLE_FILTER.set(handle).ok();
 
@@ -253,6 +259,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::debug!(target: "reliquary_archiver::session", "app debug");
             tracing::info!(target: "reliquary_archiver::session", "app info");
+            tracing::info!(target: "reliquary_archiver::gacha", "accounting line");
             tracing::info!(target: "reliquary::network", "library info");
             tracing::warn!(target: "reliquary::network::kcp", "library warning");
             tracing::info!(target: "pktmon::realtime", "pktmon info");
@@ -269,6 +276,8 @@ mod tests {
         assert!(output.contains("app info"));
         assert!(output.contains("library warning"));
         assert!(output.contains("pktmon warning"));
+        // The app's own info comes through whatever its target, matching the app's directive by prefix
+        assert!(output.contains("accounting line"));
         assert!(!output.contains("app debug"));
         assert!(!output.contains("library info"));
         assert!(!output.contains("pktmon info"));

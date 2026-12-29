@@ -62,6 +62,14 @@ impl OptimizerExporter {
             self.materials.insert(material.id, material.clone());
         }
 
+        debug!(
+            uid = self.uid,
+            relics = relics.len(),
+            light_cones = light_cones.len(),
+            materials = materials.len(),
+            "ingest_items converted the packet into exporter state"
+        );
+
         (relics, light_cones, materials)
     }
 
@@ -152,6 +160,17 @@ impl OptimizerExporter {
 
         let (relics, light_cones, materials) = self.ingest_items(&sync.relic_list, &sync.equipment_list, &sync.material_list);
 
+        debug!(
+            uid = self.uid,
+            incoming_relics = sync.relic_list.len(),
+            incoming_equipment = sync.equipment_list.len(),
+            incoming_materials = sync.material_list.len(),
+            deleted_relics = sync.del_relic_list.len(),
+            deleted_equipment = sync.del_equipment_list.len(),
+            has_basic_info = sync.basic_info.is_some(),
+            "handle_player_sync routed a PlayerSyncScNotify to ingest_items"
+        );
+
         if !relics.is_empty() {
             info!(num = relics.len(), "found updated relics");
             events.push(CaptureEvent::RelicsChanged(relics));
@@ -168,8 +187,17 @@ impl OptimizerExporter {
         }
 
         if let Some(basic_info) = sync.basic_info.into_option() {
+            let before = self.gacha;
             self.gacha.oneric_shards = basic_info.oneric_shard_count;
             self.gacha.stellar_jade = basic_info.stellar_jade_count;
+            debug!(
+                uid = self.uid,
+                stellar_jade = self.gacha.stellar_jade,
+                stellar_jade_delta = self.gacha.stellar_jade as i64 - before.stellar_jade as i64,
+                oneric_shards = self.gacha.oneric_shards,
+                oneric_shards_delta = self.gacha.oneric_shards as i64 - before.oneric_shards as i64,
+                "PlayerSyncScNotify carried the account's gacha currency"
+            );
 
             events.push(CaptureEvent::FundsChanged(self.gacha));
         }
