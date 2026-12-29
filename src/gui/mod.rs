@@ -33,10 +33,10 @@ use tracing::info;
 use crate::accounts::{Captured, MultiAccountManager, SharedManager};
 use crate::capture::Tap;
 use crate::i18n::{Intl, format_message};
+use crate::serve::{PortCommand, start_dynamic_server};
 use crate::session::SessionEvent;
 use crate::warps::item;
 use crate::warps::service::{Command as WarpCommand, WarpService};
-use crate::websocket::{PortCommand, start_dynamic_websocket_server};
 
 mod art;
 mod background;
@@ -401,7 +401,7 @@ async fn refresh_inventory(app: &AppHandle<Ui>, manager: &Mutex<MultiAccountMana
     app.update_if(move |s, _| s.inventory_changed(uid, inventory) | s.roster_changed(uid, roster));
 }
 
-/// Runs the WebSocket server and reports its port and clients to the window
+/// Runs the server and reports its port and clients to the window
 async fn forward_server(
     app: AppHandle<Ui>,
     manager: SharedManager,
@@ -410,7 +410,7 @@ async fn forward_server(
     selected_rx: watch::Receiver<Option<u32>>,
     warps: watch::Receiver<Option<Arc<WarpService>>>,
 ) {
-    let (ports, clients) = start_dynamic_websocket_server(WatchStream::new(port_rx), manager, captures, selected_rx, warps);
+    let (ports, clients) = start_dynamic_server(WatchStream::new(port_rx), manager, captures, selected_rx, warps);
 
     let client_app = app.clone();
     tokio::spawn(async move {

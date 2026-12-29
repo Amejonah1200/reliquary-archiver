@@ -18,8 +18,8 @@ use super::state::{RegistryError, Ui};
 use crate::accounts::{MultiAccountManager, SharedManager};
 use crate::capture::{Replay, Tap};
 use crate::i18n::{Intl, format_message};
+use crate::serve::PortCommand;
 use crate::warps::service::{Command as WarpCommand, WarpService};
-use crate::websocket::PortCommand;
 
 pub struct Services {
     rt: Handle,

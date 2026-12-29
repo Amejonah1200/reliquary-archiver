@@ -150,7 +150,7 @@ pub fn apply(act: Act, s: &mut Ui, tx: &mut Tx) {
         }
         Act::SyncFailed => {
             s.sync = LiveSync::Starting;
-            s.sync_failed(crate::websocket::ServerError::PortInUse(s.settings.ws_port));
+            s.sync_failed(crate::serve::ServerError::PortInUse(s.settings.ws_port));
         }
         Act::SyncPaused => s.sync = LiveSync::Closed,
 

@@ -24,7 +24,7 @@ use crate::capture::SourceSpec;
 use crate::shutdown::Shutdown;
 
 #[cfg(feature = "stream")]
-mod websocket;
+mod serve;
 
 #[cfg(feature = "gui")]
 mod gui;
